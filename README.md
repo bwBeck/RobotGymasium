@@ -225,11 +225,13 @@ keep it still for ~2 seconds after switching it on.
   latest step. The readout shows that next to the target PWM, so you can watch the ramp.
 * **STOP** or **Space** always stops. *Reset odometry* calls `env.reset()`, and **Esc**
   or closing the window stops the robot and disconnects.
-* **The safety layer is on.** The panel under the levers says *Safety armed* while all is
-  well. When the layer stops the robot, the panel **latches red** with the reason and the
-  levers centre. The robot stays stopped, whatever the levers say, until you press
-  **Clear**. Clearing never restarts the robot by itself. `--no-safety` drives without the
-  layer.
+* **The safety layer is on, with recovery.** The panel under the levers says *Safety armed*
+  while all is well. When the layer trips, the robot **backs out by itself** (see
+  *Recovery*): it reverses the last 0.5 s, spins a random way for a random time, and stops.
+  The levers centre, so it doesn't drive straight back in, and the panel turns **amber** for
+  a few seconds with the reason and the moves. `--no-recover` latches instead: the panel goes
+  **red**, and the robot stays stopped, whatever the levers say, until you press **Clear**.
+  Clearing never restarts the robot by itself. `--no-safety` drives without the layer.
 * **A plot window** opens beside it (the *Plots* button reopens it). It shows, one point per
   env step:
   * the PWM sent to the left and right tracks over the last 20 s;
@@ -255,8 +257,8 @@ The env runs in a background thread and steps it as fast as the robot answers (~
 so the window never waits for the robot. If the window freezes, that thread sends
 zero speed. Options: `--fake`, `--max-speed 0.6`, `--min-pwm 40` (small lever movements
 drive instead of sitting in the motor deadband), `--action-duration`, `--pwm-deadzone 120`,
-`--smoothing 0.5` (0 turns either off), `--no-safety`, `--recover` (back out of safety
-stops by itself, see *Recovery*). It needs
+`--smoothing 0.5` (0 turns either off), `--no-safety`, `--no-recover` (latch safety stops
+until Clear instead of backing out, see *Recovery*). It needs
 tkinter, which ships with Python. On Debian/Ubuntu: `sudo apt install python3-tk`.
 
 ## Calibration

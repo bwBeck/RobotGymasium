@@ -394,3 +394,27 @@ def test_plot_window_shades_the_stall_zone_with_safety_on(root, safe_app_and_rob
     plots.window.withdraw()
     assert _pump(root, until=lambda: len(plots.change_scatters[0].find_withtag("zone")) == 2)
     assert "red zone: stall trip, |accel x| < 0.001 (|forward ΔPWM| - 50)" in plots.info.get()
+
+
+def test_safety_recovery_backs_out_centres_the_levers_and_rearms(root):
+    robot = SimRobot(start=(2.45, 1.5, 0.0))  # 0.46 m from a wall, facing it
+    with _running_app(root, robot=robot, safety=SafetyConfig(recover=True)) as (app, robot):
+        latch = app.latch
+        assert "recovery on" in latch.title.cget("text")
+        app.hold.set(True)  # held forward: only the safety layer can stop it
+        app.joystick.set(0.0, 1.0)
+        app.joystick.release()
+        assert _pump(root, until=lambda: "recovery" in latch.title.cget("text").lower()
+                     and "re-armed" in latch.title.cget("text"))
+        assert latch.detail.cget("text").startswith("OBSTACLE") and "Reversed" in latch.detail.cget("text")
+        assert not latch.latched and str(latch.button.cget("state")) == "disabled"
+        assert "SAFETY RECOVERY" in app.readout.get() and "SAFETY STOP" not in app.readout.get()
+        assert app.joystick.position == (0.0, 0.0)  # the levers centred
+        assert not app.env.safety.tripped
+        count = app.steps_shown
+        assert _pump(root, until=lambda: app.steps_shown >= count + 2)
+        assert robot.cmd == [0, 0] and not latch.latched  # stopped after the recovery, armed
+
+        app.joystick.set(0.0, -1.0)  # drives again without pressing Clear
+        assert _pump(root, until=lambda: robot.cmd == [-204, -204])
+        app.stop_robot()

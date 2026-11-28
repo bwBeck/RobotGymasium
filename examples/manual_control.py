@@ -17,11 +17,12 @@ version of the levers (``--smoothing``), so a lever flicked to full speed ramps 
 few steps, and a smoothed PWM below 120 is sent as 0 (``--pwm-deadzone``). The side
 levers' labels show the PWM the robot actually got in the latest step.
 
-The env's safety layer is on (``--no-safety`` turns it off). When it stops the robot (a
-stall, a turn that doesn't happen, an obstacle ahead) the panel under the levers latches
-red with the reason, the levers centre, and the robot stays stopped until you press its
-"Clear" button. With ``--recover`` the env backs out by itself instead: it replays the
-last 0.5 s of commands in reverse, spins in a random direction and re-arms.
+The env's safety layer is on (``--no-safety`` turns it off), with recovery. When it trips
+(a stall, a turn that doesn't happen, an obstacle ahead) the env backs out by itself: it
+replays the last 0.5 s of commands in reverse, spins in a random direction, stops and
+re-arms. The levers centre and the panel under them turns amber for a few seconds with
+the reason and the moves. With ``--no-recover`` a trip latches instead: the panel goes red
+and the robot stays stopped until you press its "Clear" button.
 
 The window shows the live camera feed, the image the agent receives in its observation,
 and the values of the latest observation. A second window (also opened by the "Plots"
@@ -63,6 +64,7 @@ OBS_ZOOM = 2  # the agent's image is shown enlarged, nearest-neighbour
 UI_PERIOD_MS = 40  # window refresh, ~25 fps
 UI_STALE_S = 1.0  # the env thread stops the robot if the window stops refreshing
 RETRY_S = 2.0  # wait between connection attempts
+RECOVERED_SHOW_S = 4.0  # how long the latch panel reports a safety recovery
 _BILINEAR = getattr(Image, "Resampling", Image).BILINEAR
 
 
@@ -104,7 +106,8 @@ def format_readout(r: StepResult) -> str:
     target_l, target_r = i.get("pwm_target", (0, 0))
     age = i.get("image_age")
     flags = [name for name, on in (
-        ("SAFETY STOP", i.get("safety_trip") is not None),
+        ("SAFETY STOP", i.get("safety_trip") is not None and i.get("safety_recovery") is None),
+        ("SAFETY RECOVERY", i.get("safety_recovery") is not None),
         ("IMU NOT OK", not i["imu_ok"]),
         ("watchdog stop", i["watchdog_stopped"]),
         ("ROBOT REBOOTED", i["robot_rebooted"]),
@@ -141,6 +144,7 @@ class Shared:
         self._status = ("starting...", False)
         self._safety_trip: SafetyTrip | None = None  # the env's latched trip, as last seen
         self._safety_clear_requested = False
+        self._recovery: tuple[SafetyTrip, list] | None = None  # the latest (trip, moves) the env backed out of
         # Every step, for the plots: (time, pwm_left, pwm_right, accel_x, accel_y, accel_z,
         # yaw_rate) - yaw rate in deg/s, counter-clockwise positive
         self._history: deque[tuple[float, ...]] = deque(maxlen=5000)
@@ -195,6 +199,12 @@ class Shared:
         with self._lock:
             return self._safety_trip, self._safety_clear_requested
 
+    def recovery(self) -> tuple[SafetyTrip, list] | None:
+        """The latest safety recovery as (trip, moves), or None if there was none yet. A
+        new one is a new tuple."""
+        with self._lock:
+            return self._recovery
+
     def publish(self, result: StepResult) -> None:
         pwm_left, pwm_right = result.info.get("pwm", (0, 0))  # resets send no PWM
         accel = result.obs.get("accel", (0.0, 0.0, 0.0))
@@ -206,7 +216,10 @@ class Shared:
         with self._lock:
             self._result = result
             self._history.append(row)
-            if "safety_trip" in result.info:  # absent without a safety layer
+            if result.info.get("safety_recovery") is not None:  # the env backed out and re-armed
+                self._recovery = (result.info["safety_trip"], result.info["safety_recovery"])
+                self._safety_trip = None
+            elif "safety_trip" in result.info:  # absent without a safety layer
                 self._safety_trip = result.info["safety_trip"]
 
     def history(self) -> list[tuple[float, ...]]:
@@ -411,7 +424,7 @@ class SafetyLatch(tk.Frame):
     """The env's safety layer: quiet while armed; once it trips, a red latch with the reason
     and a "Clear" button. Every state has the same size, so the window never resizes."""
 
-    RED, RED_DARK, GREEN, GREY = "#d93025", "#b3261e", "#1e8e3e", "#5f6b7a"
+    RED, RED_DARK, GREEN, GREY, AMBER = "#d93025", "#b3261e", "#1e8e3e", "#5f6b7a", "#e37400"
 
     def __init__(self, master: tk.Misc, on_clear, bg: str, wrap: int = 320):
         """``wrap``: the reason's line width [px] until the panel knows its own width."""
@@ -434,9 +447,18 @@ class SafetyLatch(tk.Frame):
                     "the robot's hold timeout stop it.", self.GREY, "Clear", enabled=False)
 
     def show_armed(self, config: SafetyConfig) -> None:
-        self._paint(False, "\u25cf Safety armed",
-                    f"Stops the robot on a stall, a turn that doesn't happen, or an obstacle "
+        action = "Backs the robot out" if config.recover else "Stops the robot"
+        self._paint(False, "\u25cf Safety armed" + (" (recovery on)" if config.recover else ""),
+                    f"{action} on a stall, a turn that doesn't happen, or an obstacle "
                     f"closer than {config.min_distance:.2f} m ahead.", self.GREEN, "Clear", enabled=False)
+
+    def show_recovered(self, trip: SafetyTrip, moves: list) -> None:
+        *reverse, (turn_left, _, turn_s) = moves
+        back_s = sum(s for _, _, s in reverse)
+        side = "right" if turn_left > 0 else "left"  # left track forward = clockwise
+        self._paint(False, "\u21ba Safety recovery - re-armed",
+                    f"{trip.message}. Reversed {back_s:.2f} s, spun {side} {turn_s:.2f} s.",
+                    self.AMBER, "Clear", enabled=False)
 
     def show_tripped(self, trip: SafetyTrip, clearing: bool) -> None:
         self._paint(True, "SAFETY STOP - robot held stopped", trip.message, "white",
@@ -735,6 +757,8 @@ class ManualControlApp:
         self._tick_error: str | None = None
         self._safety_trip: SafetyTrip | None = None  # the latched trip the window has seen
         self._latch_shown: tuple | None = None  # what the latch panel shows now
+        self._recovery_seen: tuple | None = None  # the latest safety recovery the window has seen
+        self._recovered_until = 0.0  # the panel reports that recovery until then
         self.plot_seconds = plot_seconds
         self.plots: PlotWindow | None = None
         self._plots_dirty = False
@@ -977,17 +1001,30 @@ class ManualControlApp:
         if self.env.safety is None:
             return  # the panel says "off" for good
         trip, clearing = self.shared.safety()
+        recovery = self.shared.recovery()
         new_trip = trip is not None and trip is not self._safety_trip
-        self._safety_trip = trip
-        if new_trip:  # centre the levers, so clearing the latch never drives off by itself
+        new_recovery = recovery is not None and recovery is not self._recovery_seen
+        self._safety_trip, self._recovery_seen = trip, recovery
+        # Centre the levers, so neither clearing the latch nor the end of a recovery drives
+        # straight back into what tripped it.
+        if new_trip or new_recovery:
             self.stop_robot()
-        shown = (trip, clearing and trip is not None)
+        if new_recovery:
+            self._recovered_until = time.monotonic() + RECOVERED_SHOW_S
+        if trip is not None:
+            shown = (trip, clearing)
+        elif recovery is not None and time.monotonic() < self._recovered_until:
+            shown = ("recovered", recovery)
+        else:
+            shown = (None, False)
         if shown != self._latch_shown:
             self._latch_shown = shown
-            if trip is None:
-                self.latch.show_armed(self.env.safety.config)
-            else:
+            if trip is not None:
                 self.latch.show_tripped(trip, clearing)
+            elif shown[0] == "recovered":
+                self.latch.show_recovered(*recovery)
+            else:
+                self.latch.show_armed(self.env.safety.config)
 
     def _refresh_camera(self) -> None:
         frame = self.env.render()  # newest full-size frame; safe while the runner steps
@@ -1045,9 +1082,9 @@ def main() -> None:
                              "(env default 0.5; 0 = off)")
     parser.add_argument("--no-safety", action="store_true",
                         help="drive without the env's safety layer (stall / no-turn / obstacle stop)")
-    parser.add_argument("--recover", action="store_true",
-                        help="on a safety stop, back out by itself: replay the last 0.5 s reversed, "
-                             "spin a random way, re-arm")
+    parser.add_argument("--no-recover", action="store_true",
+                        help="latch safety stops until you press Clear, instead of backing out by "
+                             "itself (replay the last 0.5 s reversed, spin a random way, re-arm)")
     parser.add_argument("--no-plots", action="store_true",
                         help="don't open the plot window at start (the Plots button still does)")
     parser.add_argument("--plot-seconds", type=float, default=20.0,
@@ -1061,7 +1098,7 @@ def main() -> None:
         parser.exit(1, f"cannot open a window: {exc}\n")
     max_speed = min(max(args.max_speed, 0.1), 1.0)
     env_kwargs = {"render_mode": "rgb_array", "action_duration": args.action_duration,
-                  "min_pwm": args.min_pwm, "safety": None if args.no_safety else SafetyConfig(recover=args.recover)}
+                  "min_pwm": args.min_pwm, "safety": None if args.no_safety else SafetyConfig(recover=not args.no_recover)}
     if args.pwm_deadzone is not None:
         env_kwargs["pwm_deadzone"] = args.pwm_deadzone
     if args.smoothing is not None:
