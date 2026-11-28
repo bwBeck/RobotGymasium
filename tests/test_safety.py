@@ -269,37 +269,36 @@ def test_safety_judges_the_pwm_the_robot_gets_not_the_action():
 
 # ------------------------------------------------------------- recovery
 
-def test_recovery_replays_the_last_window_reversed_then_spins():
-    layer = SafetyLayer(SafetyConfig(recover=True, recover_window=0.5, recover_turn_pwm=180,
-                                     recover_turn_time=(0.3, 1.0)))
-    # Commands every 0.2 s; the trip stops the robot at t = 1.0.
-    history = [(0.0, (200, 200)), (0.2, (150, 150)), (0.4, (0, 0)), (0.6, (130, 160)), (0.8, (170, 170))]
-    plan = layer.recovery_plan(history, 1.0, max_run=0.6, rng=np.random.default_rng(0))
-    *reverse, turn = plan
-    # Inside [0.5, 1.0]: 0.1 s of the pause (skipped), 0.2 s of (130, 160), 0.2 s of (170, 170).
-    assert [(l, r) for l, r, _ in reverse] == [(-170, -170), (-130, -160)]
-    assert [s for _, _, s in reverse] == pytest.approx([0.2, 0.2])
-    assert turn[0] == -turn[1] and abs(turn[0]) == 180 and 0.3 <= turn[2] <= 1.0
+@pytest.mark.parametrize("last_drive, expected", [((150, 150), -175), ((200, 100), -175), ((150, -150), -175),
+                                                  ((0, 0), -175), ((-150, -150), 175), ((-200, 50), 175)])
+def test_recovery_backs_off_against_the_last_driving_direction(last_drive, expected):
+    layer = SafetyLayer(SafetyConfig(recover=True))
+    pwm, seconds, _ = layer.recovery_plan(last_drive, np.random.default_rng(0))
+    assert pwm == (expected, expected) and seconds == 0.5
 
 
-def test_recovery_caps_each_command_at_the_robots_hold_timeout():
-    layer = SafetyLayer(SafetyConfig(recover=True, recover_window=0.5))
-    plan = layer.recovery_plan([(0.0, (150, 150))], 2.0, max_run=0.3, rng=np.random.default_rng(0))
-    assert len(plan) == 1  # it stopped by itself at 0.3 s, long before the window: only the spin
-
-
-def test_recovery_turns_both_ways_for_random_times():
+def test_recovery_turns_by_random_angles_within_90_degrees_both_ways():
     layer = SafetyLayer(SafetyConfig(recover=True))
     rng = np.random.default_rng(1)
-    turns = [layer.recovery_plan([], 0.0, 0.6, rng)[-1] for _ in range(50)]
-    assert {t[0] > 0 for t in turns} == {True, False}
-    assert len({t[2] for t in turns}) == 50
+    angles = [layer.recovery_plan((150, 150), rng)[2] for _ in range(200)]
+    assert all(-90 <= a <= 90 for a in angles)
+    assert min(angles) < -60 and max(angles) > 60  # spread over the whole range
 
 
-@pytest.mark.parametrize("start", [(2.55, 1.5, 0.0)])
-def test_recovery_backs_away_turns_and_rearms(start):
-    with FakeRobotServer(robot=SimRobot(start=start)) as fake:  # 0.36 m from the wall, facing it
-        env = RoboGym(**fake.env_kwargs(), **FAST, camera="none", safety=SafetyConfig(recover=True))
+def test_recovery_settings_come_from_the_config():
+    layer = SafetyLayer(SafetyConfig(recover=True, recover_reverse_pwm=200, recover_reverse_time=0.8,
+                                     recover_max_turn=30))
+    pwm, seconds, angle = layer.recovery_plan((100, 100), np.random.default_rng(2))
+    assert pwm == (-200, -200) and seconds == 0.8 and -30 <= angle <= 30
+
+
+def _recovering_env(fake, **config):
+    return RoboGym(**fake.env_kwargs(), **FAST, camera="none", safety=SafetyConfig(recover=True, **config))
+
+
+def test_recovery_backs_away_turns_and_rearms():
+    with FakeRobotServer(robot=SimRobot(start=(2.55, 1.5, 0.0))) as fake:  # 0.36 m from the wall, facing it
+        env = _recovering_env(fake)
         try:
             env.reset(seed=3)
             for _ in range(20):
@@ -307,17 +306,54 @@ def test_recovery_backs_away_turns_and_rearms(start):
                 if info["safety_trip"] is not None:
                     break
             assert info["safety_trip"].trigger == "obstacle"
-            *reverse, (turn_l, turn_r, _) = info["safety_recovery"]
-            assert reverse and all(l == r == -102 for l, r, _ in reverse)
-            assert sum(s for _, _, s in reverse) == pytest.approx(0.5, abs=0.05)
-            assert turn_l == -turn_r and abs(turn_l) == 180
+            rec = info["safety_recovery"]
+            assert rec["reverse"] == ((-175, -175), 0.5)
+            assert -90 <= rec["turn_target"] <= 90
+            assert rec["turned"] == pytest.approx(rec["turn_target"], rel=0.2, abs=3)  # first turn: model rate
             sent = [s for s in fake.robot.received if s.startswith("A,")]
-            assert re.fullmatch(rf"A,\d+,{turn_l},{turn_r},\d+", sent[-2])
+            assert any(re.fullmatch(r"A,\d+,-175,-175,500", s) for s in sent)
             assert re.fullmatch(r"A,\d+,0,0,0", sent[-1]) and fake.robot.cmd == [0, 0]
             assert not env.safety.tripped  # re-armed
 
             obs, _, _, _, info = env.step([0.0, 0.0])  # the next obs covers the recovery
             assert info["safety_trip"] is None and info["safety_recovery"] is None
             assert obs["distance"][0] > 0.15
+            assert math.degrees(obs["delta_pose"][2]) == pytest.approx(rec["turned"], abs=3)
+        finally:
+            env.close()
+
+
+def test_recovery_turns_by_the_measured_angle_and_learns_the_rate():
+    with FakeRobotServer(robot=SimRobot()) as fake:
+        env = _recovering_env(fake)
+        try:
+            env.reset()
+            results = []
+            for angle in [-45.0, 80.0, -80.0, 30.0, -60.0, 15.0]:
+                env.safety.recovery_plan = lambda last_drive, rng, a=angle: ((-175, -175), 0.1, a)
+                env.safety._latch("stall", "test")
+                theta0 = env.last_state.theta
+                turned = env._recover()["turned"]
+                env.step([0.0, 0.0])
+                assert math.degrees(env.last_state.theta - theta0) == pytest.approx(turned, abs=1)
+                results.append((angle, turned))
+            # The first turn relies on the motor model's rate, which ignores track slip: the
+            # sim robot turns ~13 % slower. Every later one uses the rate learned from the last.
+            (angle, turned), *learned = results
+            assert turned == pytest.approx(angle, rel=0.2)
+            for angle, turned in learned:
+                assert turned == pytest.approx(angle, abs=4), results
+        finally:
+            env.close()
+
+
+def test_recovery_backs_off_forwards_after_reversing_into_a_wall():
+    with FakeRobotServer(robot=SimRobot(start=(0.12, 1.5, 0.0))) as fake:  # back against the wall
+        env = _recovering_env(fake)
+        try:
+            env.reset()
+            _, _, _, _, info = env.step([-0.6, -0.6])
+            assert info["safety_trip"].trigger == "stall"
+            assert info["safety_recovery"]["reverse"] == ((175, 175), 0.5)
         finally:
             env.close()

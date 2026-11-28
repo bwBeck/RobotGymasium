@@ -167,6 +167,12 @@ class RobotLink:
         with self._send_lock:
             self.transport.write(data)
 
+    def send_command(self, kind: str, fields: list[int]) -> None:
+        """Sends a command without waiting for its reply; the reader drops that reply as
+        stale. For timing-critical sequences where waiting would cost too long."""
+        self._seq = self._seq % 65535 + 1
+        self.send(encode_command(kind, self._seq, *fields))
+
     def request(self, kind: str, fields: list[int], timeout: float) -> RobotState:
         """Sends a command and waits for the O frame carrying its sequence number."""
         self._seq = self._seq % 65535 + 1

@@ -430,7 +430,8 @@ def test_safety_recovery_backs_out_centres_the_levers_and_rearms(root):
         app.joystick.release()
         assert _pump(root, until=lambda: "recovery" in latch.title.cget("text").lower()
                      and "re-armed" in latch.title.cget("text"))
-        assert latch.detail.cget("text").startswith("OBSTACLE") and "Reversed" in latch.detail.cget("text")
+        assert latch.detail.cget("text").startswith("OBSTACLE")
+        assert "Drove back at 175 PWM for 0.5 s, turned" in latch.detail.cget("text")
         assert not latch.latched and str(latch.button.cget("state")) == "disabled"
         assert "SAFETY RECOVERY" in app.readout.get() and "SAFETY STOP" not in app.readout.get()
         assert app.joystick.position == (0.0, 0.0)  # the levers centred

@@ -127,15 +127,26 @@ A trip **latches**. The env stops the robot at once, then every step sends zero 
 `terminated_fn=lambda obs, info: info["safety_trip"] is not None`.
 
 **Recovery.** `SafetyConfig(recover=True)` makes the env back out of a trip by itself, inside
-the step that tripped. The env keeps the PWM commands it sent recently. It replays the
-last `recover_window` (0.5) seconds of them newest first with the PWM negated, so the
-robot drives back along its path (pauses are skipped). Then it spins in place: one track
-at +`recover_turn_pwm` (180), the other at −180, in a random direction (from
-`env.np_random`, so `reset(seed=...)` repeats it) for a random time in `recover_turn_time`
-(0.3–1.0 s). Then it stops and clears the latch. That step's `info["safety_trip"]` still
-holds the trip, and `info["safety_recovery"]` lists the `(left, right, seconds)` moves
-(`None` on other steps). The next observation's deltas include the recovery motion. The
-safety checks don't run during the replay, and nothing watches behind the robot.
+the step that tripped:
+
+1. Both tracks run at `recover_reverse_pwm` (175) for `recover_reverse_time` (0.5 s), against
+   the way the robot was last driving. That means backwards after driving forward (or only
+   spinning), and forwards after reversing into something.
+2. It turns in place, one track at +`recover_turn_pwm` (180) and the other at −180, by a
+   random angle in ±`recover_max_turn` (90°). The angle comes from `env.np_random`, so
+   `reset(seed=...)` repeats it. The turn is timed as angle ÷ turn rate, because waiting to
+   read the target heading over the 9600-baud link would overshoot by 20–30°. The first
+   turn uses the rate the motor model in `RobotCalibration` predicts. After that, the env
+   learns the rate from each finished turn (gyro heading ÷ time), and the heading in the
+   replies corrects it mid-turn. In the simulator, turns land within ~3°. If the robot
+   hasn't finished turning after `recover_turn_timeout` (3 s), it gives up.
+3. It stops and clears the latch.
+
+That step's `info["safety_trip"]` still holds the trip. `info["safety_recovery"]` is a dict:
+`reverse` = `((left, right), seconds)`, `turn_target` and `turned` (degrees,
+counter-clockwise positive, measured after the robot settles). It's `None` on other steps.
+The next observation's deltas include the recovery motion. The safety checks don't run
+during recovery, and nothing watches behind the robot.
 
 The checks judge the PWM the robot actually receives (after the smoothing and deadzone), not
 the action passed to `step()`. Smoothing spreads a speed change over several steps, so the
@@ -229,7 +240,8 @@ keep it still for ~2 seconds after switching it on.
   or closing the window stops the robot and disconnects.
 * **The safety layer is on, with recovery.** The panel under the levers says *Safety armed*
   while all is well. When the layer trips, the robot **backs out by itself** (see
-  *Recovery*): it reverses the last 0.5 s, spins a random way for a random time, and stops.
+  *Recovery*): it drives back at 175 PWM for 0.5 s, turns by a random angle up to 90° either
+  way, and stops.
   The levers centre, so it doesn't drive straight back in, and the panel turns **amber** for
   a few seconds with the reason and the moves. `--no-recover` latches instead: the panel goes
   **red**, and the robot stays stopped, whatever the levers say, until you press **Clear**.

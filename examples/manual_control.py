@@ -19,8 +19,8 @@ levers' labels show the PWM the robot actually got in the latest step.
 
 The env's safety layer is on (``--no-safety`` turns it off), with recovery. When it trips
 (a stall, a turn that doesn't happen, an obstacle ahead) the env backs out by itself: it
-replays the last 0.5 s of commands in reverse, spins in a random direction, stops and
-re-arms. The levers centre and the panel under them turns amber for a few seconds with
+drives at 175 PWM for 0.5 s against the way it was going, turns by a random angle between
+-90 and +90 degrees, stops and re-arms. The levers centre and the panel under them turns amber for a few seconds with
 the reason and the moves. With ``--no-recover`` a trip latches instead: the panel goes red
 and the robot stays stopped until you press its "Clear" button.
 
@@ -144,7 +144,7 @@ class Shared:
         self._status = ("starting...", False)
         self._safety_trip: SafetyTrip | None = None  # the env's latched trip, as last seen
         self._safety_clear_requested = False
-        self._recovery: tuple[SafetyTrip, list] | None = None  # the latest (trip, moves) the env backed out of
+        self._recovery: tuple[SafetyTrip, dict] | None = None  # the latest (trip, recovery) the env backed out of
         # Every step, for the plots: (time, pwm_left, pwm_right, accel_x, accel_y, accel_z,
         # yaw_rate) - yaw rate in deg/s, counter-clockwise positive
         self._history: deque[tuple[float, ...]] = deque(maxlen=5000)
@@ -199,8 +199,8 @@ class Shared:
         with self._lock:
             return self._safety_trip, self._safety_clear_requested
 
-    def recovery(self) -> tuple[SafetyTrip, list] | None:
-        """The latest safety recovery as (trip, moves), or None if there was none yet. A
+    def recovery(self) -> tuple[SafetyTrip, dict] | None:
+        """The latest safety recovery as (trip, info["safety_recovery"]), or None if there was none yet. A
         new one is a new tuple."""
         with self._lock:
             return self._recovery
@@ -452,12 +452,14 @@ class SafetyLatch(tk.Frame):
                     f"{action} on a stall, a turn that doesn't happen, or an obstacle "
                     f"closer than {config.min_distance:.2f} m ahead.", self.GREEN, "Clear", enabled=False)
 
-    def show_recovered(self, trip: SafetyTrip, moves: list) -> None:
-        *reverse, (turn_left, _, turn_s) = moves
-        back_s = sum(s for _, _, s in reverse)
-        side = "right" if turn_left > 0 else "left"  # left track forward = clockwise
+    def show_recovered(self, trip: SafetyTrip, recovery: dict) -> None:
+        (pwm, _), seconds = recovery["reverse"]
+        way = "back" if pwm < 0 else "forward"
+        turned = recovery["turned"]
+        side = "left" if turned > 0 else "right"  # counter-clockwise positive
         self._paint(False, "\u21ba Safety recovery - re-armed",
-                    f"{trip.message}. Reversed {back_s:.2f} s, spun {side} {turn_s:.2f} s.",
+                    f"{trip.message}. Drove {way} at {abs(pwm)} PWM for {seconds:.1f} s, turned "
+                    f"{side} {abs(turned):.0f}\u00b0 (target {recovery['turn_target']:+.0f}\u00b0).",
                     self.AMBER, "Clear", enabled=False)
 
     def show_tripped(self, trip: SafetyTrip, clearing: bool) -> None:
@@ -1097,7 +1099,7 @@ def main() -> None:
                         help="drive without the env's safety layer (stall / no-turn / obstacle stop)")
     parser.add_argument("--no-recover", action="store_true",
                         help="latch safety stops until you press Clear, instead of backing out by "
-                             "itself (replay the last 0.5 s reversed, spin a random way, re-arm)")
+                             "itself (175 PWM back for 0.5 s, turn a random -90..+90 deg, re-arm)")
     parser.add_argument("--no-plots", action="store_true",
                         help="don't open the plot window at start (the Plots button still does)")
     parser.add_argument("--plot-seconds", type=float, default=20.0,

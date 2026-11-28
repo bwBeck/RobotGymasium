@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import logging
+import math
 import time
-from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any, Callable
@@ -123,9 +123,10 @@ class RoboGym(gym.Env):
     :mod:`robotgym.safety`): it stops the robot when it stalls, fails to turn or nears an
     obstacle, and holds it stopped until ``env.safety.clear()``. ``info["safety_trip"]``
     is then the latched :class:`~robotgym.safety.SafetyTrip`, or None while armed. With
-    ``SafetyConfig(recover=True)`` the env instead backs out of a trip within that step (the
-    last 0.5 s of commands replayed in reverse, then a random spin) and re-arms;
-    ``info["safety_recovery"]`` lists the ``(left, right, seconds)`` moves it made.
+    ``SafetyConfig(recover=True)`` the env instead backs out of a trip within that step
+    (175 PWM against the last driving direction for 0.5 s, then a turn by a random angle in
+    +-90 deg) and re-arms; ``info["safety_recovery"]`` is then a dict: ``reverse`` =
+    ``((left, right), seconds)``, ``turn_target`` and ``turned`` [deg, counter-clockwise +].
     """
 
     metadata = {"render_modes": ["rgb_array", "human"], "render_fps": 5}
@@ -277,7 +278,8 @@ class RoboGym(gym.Env):
         self._accel_v1_warned = False
         self._last_pwm = (0, 0)  # what the robot is running now: the safety checks' baseline
         self._smoothed = np.zeros(2)  # the smoothed [left, right] PWM, before the output deadzone
-        self._history: deque[tuple[float, tuple[int, int]]] = deque()  # (send time, PWM): for recovery
+        self._last_drive = (0, 0)  # the last non-zero PWM sent: recovery backs off against it
+        self._turn_rate: float | None = None  # learned turn-in-place rate at recover_turn_pwm [rad/s]
 
     # ------------------------------------------------------------------ gym API
 
@@ -294,7 +296,7 @@ class RoboGym(gym.Env):
         self._request("A", [0, 0, 0], self.timeout)
         self._last_pwm = (0, 0)
         self._smoothed[:] = 0.0
-        self._history.clear()
+        self._last_drive = (0, 0)
         settle = float(options.get("settle_time", self.reset_settle_time))
         if settle > 0:
             time.sleep(settle)
@@ -332,21 +334,19 @@ class RoboGym(gym.Env):
             left, right = self.safety.command((left, right), last.distance if last is not None else None)
             if self.safety.tripped:
                 self._smoothed[:] = 0.0  # nothing moves: once cleared, ramp up from rest
-        refused = self.safety is not None and self.safety.tripped and not was_tripped
 
         t_sent = time.monotonic()
         duration_ms = round(self.action_duration * 1000)
         state = self._request("A", [left, right, duration_ms], self.action_duration + self.timeout)
         prev_pwm, self._last_pwm = self._last_pwm, (left, right)
-        self._remember(t_sent, (left, right))
+        if (left, right) != (0, 0):
+            self._last_drive = (left, right)
         t_reply = time.monotonic()
         obs, info = self._observe(state, t_reply, image_newer_than=t_sent + self.action_duration)
         info["pwm"] = (left, right)
         info["pwm_target"] = target
         info["latency"] = max(0.0, t_reply - t_sent - self.action_duration)
         if self.safety is not None:
-            # A refused command stopped the robot when the step's 0 PWM arrived; any other trip stops it now.
-            t_trip = t_sent if refused else time.monotonic()
             if self.safety.check(prev_pwm, (left, right), obs, info) is not None:
                 # Stop now: the robot would keep running this step's action until the next command.
                 self._request("A", [0, 0, 0], self.timeout)
@@ -355,7 +355,7 @@ class RoboGym(gym.Env):
             info["safety_trip"] = self.safety.trip
             info["safety_recovery"] = None
             if self.safety.tripped and not was_tripped and self.safety.config.recover:
-                info["safety_recovery"] = self._recover(t_trip)
+                info["safety_recovery"] = self._recover()
 
         reward = float(self.reward_fn(obs, a, info)) if self.reward_fn else 0.0
         terminated = bool(self.terminated_fn(obs, info)) if self.terminated_fn else False
@@ -445,29 +445,87 @@ class RoboGym(gym.Env):
         pwm = np.sign(a) * pwm
         return int(round(float(pwm[0]))), int(round(float(pwm[1])))
 
-    def _remember(self, t_sent: float, pwm: tuple[int, int]) -> None:
-        """Logs a sent command; keeps only what the recovery window can still reach."""
-        self._history.append((t_sent, pwm))
-        if self.safety is None:
-            return
-        start = t_sent - self.safety.config.recover_window
-        while len(self._history) > 1 and self._history[1][0] <= start:
-            self._history.popleft()  # it ended (the next command began) before the window
+    TURN_POLL_S = 0.0  # while turning, the robot replies to each command at once: freshest heading
+    TURN_REPLY_GUESS_S = 0.1  # a turn shorter than ~one reply is timed without waiting for any
 
-    def _recover(self, t_trip: float) -> list[tuple[int, int, float]]:
-        """Backs out of a trip: replays the recent commands reversed, spins in a random
-        direction, stops and clears the latch. Returns the moves made."""
-        max_run = self.action_duration + self.hold_timeout  # the robot stops itself after that
-        plan = self.safety.recovery_plan(list(self._history), t_trip, max_run, self.np_random)
-        logger.info("safety recovery: %s", ", ".join(f"({l:+d}, {r:+d}) {s:.2f} s" for l, r, s in plan))
-        for left, right, seconds in plan:
-            self._request("A", [left, right, round(seconds * 1000)], seconds + self.timeout)
+    def _recover(self) -> dict[str, Any]:
+        """Backs out of a trip: drives straight against the last driving direction, turns
+        by a random angle, stops and clears the latch. Returns what it did."""
+        pwm, seconds, angle = self.safety.recovery_plan(self._last_drive, self.np_random)
+        start = self._request("A", [pwm[0], pwm[1], round(seconds * 1000)], seconds + self.timeout).theta
+        spin = self._turn_by(angle)
         self._request("A", [0, 0, 0], self.timeout)
+        time.sleep(3 * self.calibration.time_constant)  # let the motors run down...
+        turned = math.degrees(self._request("A", [0, 0, 0], self.timeout).theta - start)  # ...then measure
+        if spin is not None and spin > 0.05 and turned * angle > 0:  # learn the rate: angle / spin time
+            measured = math.radians(abs(turned)) / spin
+            self._turn_rate = measured if self._turn_rate is None else 0.5 * (self._turn_rate + measured)
+        logger.info("safety recovery: drove %+d PWM for %.2f s, turned %+.0f deg (target %+.0f)",
+                    pwm[0], seconds, turned, angle)
         self._last_pwm = (0, 0)
+        self._last_drive = (0, 0)
         self._smoothed[:] = 0.0
-        self._history.clear()
         self.safety.clear()
-        return plan
+        return {"reverse": (pwm, seconds), "turn_target": angle, "turned": turned}
+
+    def _model_turn_rate(self, pwm: int) -> float:
+        """Turn-in-place rate [rad/s] the motor model expects with the tracks at +-``pwm``."""
+        c = self.calibration
+        effective = max(0.0, abs(pwm) - c.deadband_pwm)
+        rps = c.max_rpm / 60.0 * effective / (255.0 - c.deadband_pwm)
+        return 2.0 * rps * math.pi * c.sprocket_diameter / c.track_width
+
+    def _turn_by(self, degrees: float) -> float | None:
+        """Turns in place by ``degrees`` (counter-clockwise positive); the caller sends the
+        stop. Returns how long it sent turn commands for [s], or None if it didn't turn or
+        gave up (``recover_turn_timeout``).
+
+        Timed, not stopped on reading the target: the heading in a reply is one transfer
+        old, the stop takes another to arrive, and the motors coast, which at ~3 rad/s over
+        a 9600-baud link is 20-30 degrees. With the motors' first-order lag the spin-up and
+        coast cancel out, so the angle is exactly rate x the time between the turn command
+        and the stop arriving - the time between sending them, as both cross the same link.
+        The rate is the one learned from past turns (the motor model's before the first);
+        the turn's own peak rate, once the replies show it, replaces the model's guess or
+        raises a learned rate.
+        """
+        c = self.safety.config
+        if abs(degrees) < 1.0:
+            return None
+        start = self._last_state.theta
+        target = math.radians(abs(degrees))
+        direction = 1 if degrees > 0 else -1  # counter-clockwise = right track forward
+        p = direction * int(c.recover_turn_pwm)
+        command = [-p, p, round(self.TURN_POLL_S * 1000)]
+        rate = self._turn_rate if self._turn_rate is not None else self._model_turn_rate(p)
+        t_begin = time.monotonic()
+        if target / rate <= self.TURN_REPLY_GUESS_S:  # waiting for a reply would overshoot
+            self._link.send_command("A", command)
+            time.sleep(target / rate)
+            return time.monotonic() - t_begin
+        prev_theta, prev_t = start, t_begin
+        peak, replies = 0.0, 0
+        while True:
+            state = self._request("A", command, self.TURN_POLL_S + self.timeout)
+            now = time.monotonic()
+            replies += 1
+            speed = direction * (state.theta - prev_theta) / max(now - prev_t, 1e-3)  # towards the target
+            prev_theta, prev_t = state.theta, now
+            if replies >= 4:  # nearly up to speed by now (the first intervals still spin up)
+                peak = max(peak, speed)
+                # A peak still a little short of full speed reads low: it may raise a learned
+                # rate, but only replaces the motor model's guess.
+                rate = max(self._turn_rate, peak) if self._turn_rate is not None else peak
+            elapsed = now - t_begin
+            spin = target / rate
+            interval = elapsed / replies  # one more reply would take about this long
+            if direction * (state.theta - start) >= target or elapsed + interval >= spin:
+                time.sleep(max(0.0, spin - elapsed))
+                return time.monotonic() - t_begin
+            if elapsed >= c.recover_turn_timeout:
+                logger.warning("safety recovery: turned only %+.0f of %+.0f deg in %.1f s (stuck?)",
+                               math.degrees(state.theta - start), degrees, c.recover_turn_timeout)
+                return None
 
     def _deadzone(self, pwm) -> tuple[int, int]:
         """Each track's PWM, or 0 where its magnitude is below ``pwm_deadzone``."""
