@@ -240,7 +240,8 @@ def test_plot_window(root, app_and_robot):
                 and f"{rows} steps" in plots.info.get())
 
     assert _pump(root, until=plots_match_history)
-    assert not plots.change_scatters[0].find_withtag("zone")  # no safety layer: no trip zone
+    assert not plots.change_scatters[0].find_withtag("zone")  # no safety layer: no trip zones
+    assert not plots.turn_scatter.find_withtag("zone")
 
     app.clear_history()  # the Clear button
     _pump(root, seconds=0.2)
@@ -388,12 +389,35 @@ def test_stall_zone_is_shaded_exactly_where_the_check_trips(root):
         assert shaded(change, accel) == trips, (change, accel, need)
 
 
-def test_plot_window_shades_the_stall_zone_with_safety_on(root, safe_app_and_robot):
+def test_no_turn_zone_is_shaded_exactly_where_the_check_trips(root):
+    config = mc.SafetyConfig()  # |L-R| > 30, |yaw rate| < 1 deg/s
+    plot = mc.Plot(root, 254, 180, "yaw rate vs PWM L-R", "PWM left - right", "yaw rate",
+                   [("yaw", "#000000", "dot")], xlim=(-540, 540), ylim=(-5, 5))
+    plot.zones = mc.no_turn_zone(config)
+    plot.redraw({})
+    zone = set(plot.find_withtag("zone"))
+    assert len(zone) == 2  # one band per turn direction
+    x0, y0, x1, y1 = plot.box
+
+    def shaded(diff, yaw):
+        px = x0 + (diff + 540) / 1080 * (x1 - x0)
+        py = y1 - (yaw + 5) / 10 * (y1 - y0)
+        return bool(zone & set(plot.find_overlapping(px, py, px, py)))
+
+    for diff, yaw in [(100, 0.0), (-100, 0.5), (300, -0.6), (0, 0.0), (15, 0.0), (-15, 0.0),
+                      (100, 2.0), (-100, -2.0), (500, 3.0)]:
+        trips = abs(diff) > config.turn_pwm_diff and abs(yaw) < config.min_yaw_rate
+        assert shaded(diff, yaw) == trips, (diff, yaw)
+
+
+def test_plot_window_shades_the_safety_zones_with_safety_on(root, safe_app_and_robot):
     app, _ = safe_app_and_robot
     plots = app.open_plots()
     plots.window.withdraw()
     assert _pump(root, until=lambda: len(plots.change_scatters[0].find_withtag("zone")) == 2)
+    assert _pump(root, until=lambda: len(plots.turn_scatter.find_withtag("zone")) == 2)
     assert "red zone: stall trip, |accel x| < 0.001 (|forward ΔPWM| - 50)" in plots.info.get()
+    assert "no-turn trip, |yaw rate| < 1 deg/s with |PWM L-R| > 30" in plots.info.get()
 
 
 def test_safety_recovery_backs_out_centres_the_levers_and_rearms(root):

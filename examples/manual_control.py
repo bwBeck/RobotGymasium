@@ -524,6 +524,15 @@ def stall_zone(config: SafetyConfig, reach: float = 1e4) -> list[list[tuple[floa
     return [[(b, 0.0), (reach, edge), (reach, -edge)], [(-b, 0.0), (-reach, edge), (-reach, -edge)]]
 
 
+def no_turn_zone(config: SafetyConfig, reach: float = 1e4) -> list[list[tuple[float, float]]]:
+    """The no-turn check's trip zone in the (PWM left - right, yaw rate) plane, as two
+    bands: |left - right| > ``turn_pwm_diff`` with |yaw rate| < ``min_yaw_rate``. The check
+    only applies while a track's |PWM| is above ``pwm_threshold``, which this plane can't
+    show: a step inside the bands trips only then."""
+    d, m = config.turn_pwm_diff, config.min_yaw_rate
+    return [[(d, -m), (reach, -m), (reach, m), (d, m)], [(-d, -m), (-d, m), (-reach, m), (-reach, -m)]]
+
+
 def _clip_polygon(points, box):
     """The part of a polygon inside the box (x0, y0, x1, y1), Sutherland-Hodgman style."""
     x0, y0, x1, y1 = box
@@ -645,7 +654,7 @@ class PlotWindow:
 
     Accel x is plotted against the forward ΔPWM (the mean of both tracks' changes), the
     value the safety layer's stall check judges; with ``safety`` given, its trip zone is
-    shaded there."""
+    shaded there, and the no-turn check's in the yaw rate vs PWM L-R plot."""
 
     MAX_STEP_GAP_S = 1.0  # a longer gap (pause, reconnect, reset) has no meaningful PWM change
 
@@ -678,6 +687,8 @@ class PlotWindow:
         # Counter-clockwise yaw is positive, so it comes with right > left: a falling slope.
         self.turn_scatter = Plot(frame, 254, 180, "yaw rate vs PWM L-R", "PWM left - right",
                                  "yaw rate (deg/s)", yaw, xlim=(-540, 540), min_span=10.0)
+        if safety is not None:
+            self.turn_scatter.zones = no_turn_zone(safety)
         self.turn_change_scatter = Plot(frame, 254, 180, "Δyaw rate vs Δ(L-R)", "Δ(PWM left - right)",
                                         "Δyaw rate (deg/s)", yaw, xlim=(-1080, 1080), min_span=10.0)
         self.pwm_plot.grid(row=0, column=0, columnspan=4)
@@ -724,7 +735,9 @@ class PlotWindow:
         if self.safety is not None:
             c = self.safety
             text += (f"    red zone: stall trip, |accel x| < {c.stall_slope:g} (|forward ΔPWM| - "
-                     f"{c.stall_offset:g}) once |forward ΔPWM| > {c.stall_offset:g}")
+                     f"{c.stall_offset:g}) once |forward ΔPWM| > {c.stall_offset:g}"
+                     f"\n    red zone (yaw rate): no-turn trip, |yaw rate| < {c.min_yaw_rate:g} deg/s "
+                     f"with |PWM L-R| > {c.turn_pwm_diff:g}, while a track's |PWM| > {c.pwm_threshold:g}")
         self.info.set(text)
 
     def _place_beside(self, root: tk.Tk) -> None:

@@ -144,8 +144,10 @@ checks run once per step on the PC, so they react a step late (~0.2 s). They add
 robot's own hold-timeout stop; they don't replace it. The thresholds are fields of
 `SafetyConfig`. Tune them for your robot with the manual-control plots. *accel x vs ΔPWM*
 shades the stall trip zone in red: every step plotted inside it would trip, so set n and b
-until your robot's normal starts and stops land outside it. *yaw rate vs PWM L−R* shows
-what `min_yaw_rate` should be.
+until your robot's normal starts and stops land outside it. *yaw rate vs PWM L−R* shades
+the no-turn trip zone the same way (|L − R| > `turn_pwm_diff`, |yaw rate| < `min_yaw_rate`).
+It only trips while a track is above `pwm_threshold`, which that plot can't show. Real turns
+should land well above or below the band.
 
 ## Things to know about this hardware
 
@@ -247,7 +249,10 @@ keep it still for ~2 seconds after switching it on.
   * a turning column: the gyro's **yaw rate** (heading change ÷ step time, deg/s,
     counter-clockwise positive) against the **left − right PWM difference**, and the change
     in yaw rate against the change in that difference. Right > left turns the robot
-    counter-clockwise, so expect a falling slope.
+    counter-clockwise, so expect a falling slope. With the safety layer on, the no-turn
+    check's trip zone is shaded red in the yaw rate plot: two thin bands at |yaw rate| <
+    `min_yaw_rate` beyond |L − R| > `turn_pwm_diff`. It only trips while a track's |PWM| is
+    above `pwm_threshold`.
 
   Overlapping series use different marker shapes, e.g. left = dot and right = ring, so
   equal values stay visible. *Clear* starts the plots fresh. `--no-plots` skips the plot
