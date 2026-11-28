@@ -126,6 +126,17 @@ A trip **latches**. The env stops the robot at once, then every step sends zero 
 `SafetyTrip` (`.trigger`, `.message`), or `None` while armed. To end episodes on a trip, pass
 `terminated_fn=lambda obs, info: info["safety_trip"] is not None`.
 
+**Recovery.** `SafetyConfig(recover=True)` makes the env back out of a trip by itself, inside
+the step that tripped. The env keeps the PWM commands it sent recently. It replays the
+last `recover_window` (0.5) seconds of them newest first with the PWM negated, so the
+robot drives back along its path (pauses are skipped). Then it spins in place: one track
+at +`recover_turn_pwm` (180), the other at −180, in a random direction (from
+`env.np_random`, so `reset(seed=...)` repeats it) for a random time in `recover_turn_time`
+(0.3–1.0 s). Then it stops and clears the latch. That step's `info["safety_trip"]` still
+holds the trip, and `info["safety_recovery"]` lists the `(left, right, seconds)` moves
+(`None` on other steps). The next observation's deltas include the recovery motion. The
+safety checks don't run during the replay, and nothing watches behind the robot.
+
 The checks judge the PWM the robot actually receives (after the smoothing and deadzone), not
 the action passed to `step()`. Smoothing spreads a speed change over several steps, so the
 `stall` check, which only looks at changes of more than b in one step, sees fewer of them. The
@@ -244,7 +255,8 @@ The env runs in a background thread and steps it as fast as the robot answers (~
 so the window never waits for the robot. If the window freezes, that thread sends
 zero speed. Options: `--fake`, `--max-speed 0.6`, `--min-pwm 40` (small lever movements
 drive instead of sitting in the motor deadband), `--action-duration`, `--pwm-deadzone 120`,
-`--smoothing 0.5` (0 turns either off), `--no-safety`. It needs
+`--smoothing 0.5` (0 turns either off), `--no-safety`, `--recover` (back out of safety
+stops by itself, see *Recovery*). It needs
 tkinter, which ships with Python. On Debian/Ubuntu: `sudo apt install python3-tk`.
 
 ## Calibration

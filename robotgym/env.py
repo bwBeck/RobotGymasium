@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any, Callable
@@ -121,7 +122,10 @@ class RoboGym(gym.Env):
     ``safety=SafetyConfig()`` adds the PC-side safety layer (``env.safety``, see
     :mod:`robotgym.safety`): it stops the robot when it stalls, fails to turn or nears an
     obstacle, and holds it stopped until ``env.safety.clear()``. ``info["safety_trip"]``
-    is then the latched :class:`~robotgym.safety.SafetyTrip`, or None while armed.
+    is then the latched :class:`~robotgym.safety.SafetyTrip`, or None while armed. With
+    ``SafetyConfig(recover=True)`` the env instead backs out of a trip within that step (the
+    last 0.5 s of commands replayed in reverse, then a random spin) and re-arms;
+    ``info["safety_recovery"]`` lists the ``(left, right, seconds)`` moves it made.
     """
 
     metadata = {"render_modes": ["rgb_array", "human"], "render_fps": 5}
@@ -273,6 +277,7 @@ class RoboGym(gym.Env):
         self._accel_v1_warned = False
         self._last_pwm = (0, 0)  # what the robot is running now: the safety checks' baseline
         self._smoothed = np.zeros(2)  # the smoothed [left, right] PWM, before the output deadzone
+        self._history: deque[tuple[float, tuple[int, int]]] = deque()  # (send time, PWM): for recovery
 
     # ------------------------------------------------------------------ gym API
 
@@ -289,6 +294,7 @@ class RoboGym(gym.Env):
         self._request("A", [0, 0, 0], self.timeout)
         self._last_pwm = (0, 0)
         self._smoothed[:] = 0.0
+        self._history.clear()
         settle = float(options.get("settle_time", self.reset_settle_time))
         if settle > 0:
             time.sleep(settle)
@@ -305,6 +311,7 @@ class RoboGym(gym.Env):
         obs, info = self._observe(state, time.monotonic(), image_newer_than=t_sent)
         if self.safety is not None:
             info["safety_trip"] = self.safety.trip  # a reset doesn't clear the latch
+            info["safety_recovery"] = None
         self._needs_reset = False
         if self.render_mode == "human":
             self.render()
@@ -319,28 +326,36 @@ class RoboGym(gym.Env):
         a = np.clip(a, -1.0, 1.0)
         target = self._action_to_pwm(a)  # the deadzone comes after the smoothing, in _smooth
         left, right = self._smooth(target)
+        was_tripped = self.safety is not None and self.safety.tripped
         if self.safety is not None:  # judges what the robot would get: zero while latched,
             last = self._last_state  # forward refused near an obstacle
             left, right = self.safety.command((left, right), last.distance if last is not None else None)
             if self.safety.tripped:
                 self._smoothed[:] = 0.0  # nothing moves: once cleared, ramp up from rest
+        refused = self.safety is not None and self.safety.tripped and not was_tripped
 
         t_sent = time.monotonic()
         duration_ms = round(self.action_duration * 1000)
         state = self._request("A", [left, right, duration_ms], self.action_duration + self.timeout)
         prev_pwm, self._last_pwm = self._last_pwm, (left, right)
+        self._remember(t_sent, (left, right))
         t_reply = time.monotonic()
         obs, info = self._observe(state, t_reply, image_newer_than=t_sent + self.action_duration)
         info["pwm"] = (left, right)
         info["pwm_target"] = target
         info["latency"] = max(0.0, t_reply - t_sent - self.action_duration)
         if self.safety is not None:
+            # A refused command stopped the robot when the step's 0 PWM arrived; any other trip stops it now.
+            t_trip = t_sent if refused else time.monotonic()
             if self.safety.check(prev_pwm, (left, right), obs, info) is not None:
                 # Stop now: the robot would keep running this step's action until the next command.
                 self._request("A", [0, 0, 0], self.timeout)
                 self._last_pwm = (0, 0)
                 self._smoothed[:] = 0.0
             info["safety_trip"] = self.safety.trip
+            info["safety_recovery"] = None
+            if self.safety.tripped and not was_tripped and self.safety.config.recover:
+                info["safety_recovery"] = self._recover(t_trip)
 
         reward = float(self.reward_fn(obs, a, info)) if self.reward_fn else 0.0
         terminated = bool(self.terminated_fn(obs, info)) if self.terminated_fn else False
@@ -429,6 +444,30 @@ class RoboGym(gym.Env):
         pwm = np.where(mag > 0, self.min_pwm + mag * (self.max_pwm - self.min_pwm), 0.0)
         pwm = np.sign(a) * pwm
         return int(round(float(pwm[0]))), int(round(float(pwm[1])))
+
+    def _remember(self, t_sent: float, pwm: tuple[int, int]) -> None:
+        """Logs a sent command; keeps only what the recovery window can still reach."""
+        self._history.append((t_sent, pwm))
+        if self.safety is None:
+            return
+        start = t_sent - self.safety.config.recover_window
+        while len(self._history) > 1 and self._history[1][0] <= start:
+            self._history.popleft()  # it ended (the next command began) before the window
+
+    def _recover(self, t_trip: float) -> list[tuple[int, int, float]]:
+        """Backs out of a trip: replays the recent commands reversed, spins in a random
+        direction, stops and clears the latch. Returns the moves made."""
+        max_run = self.action_duration + self.hold_timeout  # the robot stops itself after that
+        plan = self.safety.recovery_plan(list(self._history), t_trip, max_run, self.np_random)
+        logger.info("safety recovery: %s", ", ".join(f"({l:+d}, {r:+d}) {s:.2f} s" for l, r, s in plan))
+        for left, right, seconds in plan:
+            self._request("A", [left, right, round(seconds * 1000)], seconds + self.timeout)
+        self._request("A", [0, 0, 0], self.timeout)
+        self._last_pwm = (0, 0)
+        self._smoothed[:] = 0.0
+        self._history.clear()
+        self.safety.clear()
+        return plan
 
     def _deadzone(self, pwm) -> tuple[int, int]:
         """Each track's PWM, or 0 where its magnitude is below ``pwm_deadzone``."""

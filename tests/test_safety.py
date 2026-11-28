@@ -265,3 +265,59 @@ def test_safety_judges_the_pwm_the_robot_gets_not_the_action():
             assert seen[-2:] == [("command", (-128, -128)), ("check", (0, 0), (-128, -128))]
         finally:
             env.close()
+
+
+# ------------------------------------------------------------- recovery
+
+def test_recovery_replays_the_last_window_reversed_then_spins():
+    layer = SafetyLayer(SafetyConfig(recover=True, recover_window=0.5, recover_turn_pwm=180,
+                                     recover_turn_time=(0.3, 1.0)))
+    # Commands every 0.2 s; the trip stops the robot at t = 1.0.
+    history = [(0.0, (200, 200)), (0.2, (150, 150)), (0.4, (0, 0)), (0.6, (130, 160)), (0.8, (170, 170))]
+    plan = layer.recovery_plan(history, 1.0, max_run=0.6, rng=np.random.default_rng(0))
+    *reverse, turn = plan
+    # Inside [0.5, 1.0]: 0.1 s of the pause (skipped), 0.2 s of (130, 160), 0.2 s of (170, 170).
+    assert [(l, r) for l, r, _ in reverse] == [(-170, -170), (-130, -160)]
+    assert [s for _, _, s in reverse] == pytest.approx([0.2, 0.2])
+    assert turn[0] == -turn[1] and abs(turn[0]) == 180 and 0.3 <= turn[2] <= 1.0
+
+
+def test_recovery_caps_each_command_at_the_robots_hold_timeout():
+    layer = SafetyLayer(SafetyConfig(recover=True, recover_window=0.5))
+    plan = layer.recovery_plan([(0.0, (150, 150))], 2.0, max_run=0.3, rng=np.random.default_rng(0))
+    assert len(plan) == 1  # it stopped by itself at 0.3 s, long before the window: only the spin
+
+
+def test_recovery_turns_both_ways_for_random_times():
+    layer = SafetyLayer(SafetyConfig(recover=True))
+    rng = np.random.default_rng(1)
+    turns = [layer.recovery_plan([], 0.0, 0.6, rng)[-1] for _ in range(50)]
+    assert {t[0] > 0 for t in turns} == {True, False}
+    assert len({t[2] for t in turns}) == 50
+
+
+@pytest.mark.parametrize("start", [(2.55, 1.5, 0.0)])
+def test_recovery_backs_away_turns_and_rearms(start):
+    with FakeRobotServer(robot=SimRobot(start=start)) as fake:  # 0.36 m from the wall, facing it
+        env = RoboGym(**fake.env_kwargs(), **FAST, camera="none", safety=SafetyConfig(recover=True))
+        try:
+            env.reset(seed=3)
+            for _ in range(20):
+                obs, _, _, _, info = env.step([0.4, 0.4])
+                if info["safety_trip"] is not None:
+                    break
+            assert info["safety_trip"].trigger == "obstacle"
+            *reverse, (turn_l, turn_r, _) = info["safety_recovery"]
+            assert reverse and all(l == r == -102 for l, r, _ in reverse)
+            assert sum(s for _, _, s in reverse) == pytest.approx(0.5, abs=0.05)
+            assert turn_l == -turn_r and abs(turn_l) == 180
+            sent = [s for s in fake.robot.received if s.startswith("A,")]
+            assert re.fullmatch(rf"A,\d+,{turn_l},{turn_r},\d+", sent[-2])
+            assert re.fullmatch(r"A,\d+,0,0,0", sent[-1]) and fake.robot.cmd == [0, 0]
+            assert not env.safety.tripped  # re-armed
+
+            obs, _, _, _, info = env.step([0.0, 0.0])  # the next obs covers the recovery
+            assert info["safety_trip"] is None and info["safety_recovery"] is None
+            assert obs["distance"][0] > 0.15
+        finally:
+            env.close()

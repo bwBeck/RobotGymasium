@@ -20,7 +20,8 @@ levers' labels show the PWM the robot actually got in the latest step.
 The env's safety layer is on (``--no-safety`` turns it off). When it stops the robot (a
 stall, a turn that doesn't happen, an obstacle ahead) the panel under the levers latches
 red with the reason, the levers centre, and the robot stays stopped until you press its
-"Clear" button.
+"Clear" button. With ``--recover`` the env backs out by itself instead: it replays the
+last 0.5 s of commands in reverse, spins in a random direction and re-arms.
 
 The window shows the live camera feed, the image the agent receives in its observation,
 and the values of the latest observation. A second window (also opened by the "Plots"
@@ -1044,6 +1045,9 @@ def main() -> None:
                              "(env default 0.5; 0 = off)")
     parser.add_argument("--no-safety", action="store_true",
                         help="drive without the env's safety layer (stall / no-turn / obstacle stop)")
+    parser.add_argument("--recover", action="store_true",
+                        help="on a safety stop, back out by itself: replay the last 0.5 s reversed, "
+                             "spin a random way, re-arm")
     parser.add_argument("--no-plots", action="store_true",
                         help="don't open the plot window at start (the Plots button still does)")
     parser.add_argument("--plot-seconds", type=float, default=20.0,
@@ -1057,7 +1061,7 @@ def main() -> None:
         parser.exit(1, f"cannot open a window: {exc}\n")
     max_speed = min(max(args.max_speed, 0.1), 1.0)
     env_kwargs = {"render_mode": "rgb_array", "action_duration": args.action_duration,
-                  "min_pwm": args.min_pwm, "safety": None if args.no_safety else SafetyConfig()}
+                  "min_pwm": args.min_pwm, "safety": None if args.no_safety else SafetyConfig(recover=args.recover)}
     if args.pwm_deadzone is not None:
         env_kwargs["pwm_deadzone"] = args.pwm_deadzone
     if args.smoothing is not None:

@@ -22,6 +22,13 @@ A trip latches: the env stops the robot at once (it would otherwise keep running
 step's action until the next command), and every later step sends zero PWM until
 ``env.safety.clear()``. ``reset()`` does not clear it.
 
+With ``recover=True`` the env backs out of a trip by itself instead, within the step that
+tripped: it replays the PWM commands of the last ``recover_window`` (0.5) seconds in
+reverse order and negated, so the robot retraces its path, then spins in place (tracks
+at opposite PWM) in a random direction for a random time, stops and clears the latch.
+``info["safety_trip"]`` still reports that step's trip and ``info["safety_recovery"]``
+the moves made. The replay is not checked (there is no rear sensor).
+
 The checks run on the PC, so they react one step late (~0.2 s) and only as fast as the
 link allows. They complement the robot's own hold-timeout stop; they don't replace it.
 """
@@ -31,7 +38,9 @@ from __future__ import annotations
 import logging
 import math
 from dataclasses import dataclass
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
+
+import numpy as np
 
 logger = logging.getLogger("robotgym")
 
@@ -49,7 +58,11 @@ class SafetyConfig:
     turn_pwm_diff: int = 30  # no turn: |left - right PWM| above this...
     min_yaw_rate: float = 1.0  # ...but |yaw rate| stayed below this [deg/s]
     min_distance: float = 0.15  # obstacle: closest ultrasonic range allowed while driving forward [m]
-
+    # Recovery (off by default): on a trip, undo the last moves and turn away, then re-arm.
+    recover: bool = False
+    recover_window: float = 0.5  # replay the PWM commands of this many seconds before the trip, reversed [s]
+    recover_turn_pwm: int = 180  # spin in place afterwards: one track +this, the other -this
+    recover_turn_time: tuple[float, float] = (0.3, 1.0)  # spin duration, uniform in this range [s]
 
     def stall_min_accel(self, change: float) -> float | None:
         """The |accel x| [m/s^2] a forward PWM change of ``change`` must bring, or None
@@ -137,6 +150,33 @@ class SafetyLayer:
             return self._latch("no_turn", f"NO TURN: PWM left - right {diff:+d} but yaw rate was "
                                           f"{yaw_rate:+.2f} deg/s (needs ±{c.min_yaw_rate:.1f})")
         return None
+
+    def recovery_plan(self, history: Sequence[tuple[float, tuple[int, int]]], t_trip: float,
+                      max_run: float, rng: np.random.Generator) -> list[tuple[int, int, float]]:
+        """The moves that back out of a trip, as ``(left PWM, right PWM, seconds)``.
+
+        ``history`` is ``(send time, PWM)`` of the commands sent before the trip, oldest
+        first, and ``t_trip`` when the robot was stopped (same clock). Each command ran
+        until the next one, at most ``max_run`` s (the robot's hold timeout stops it). The
+        part of that inside the last ``recover_window`` seconds is replayed newest first
+        with the PWM negated, which drives the robot back along its path (pauses are
+        skipped: they didn't move it). Then the robot spins in place, in a random direction,
+        for a random time in ``recover_turn_time``.
+        """
+        c = self.config
+        start = t_trip - c.recover_window
+        segments = []
+        for i, (t, pwm) in enumerate(history):
+            end = min(history[i + 1][0] if i + 1 < len(history) else t_trip, t + max_run, t_trip)
+            seconds = end - max(t, start)
+            if seconds >= 0.01 and pwm != (0, 0):
+                segments.append((-int(pwm[0]), -int(pwm[1]), seconds))
+        plan = segments[::-1]
+        lo, hi = c.recover_turn_time
+        direction = 1 if rng.random() < 0.5 else -1
+        turn = c.recover_turn_pwm * direction
+        plan.append((turn, -turn, float(rng.uniform(lo, hi))))
+        return plan
 
     def _latch(self, trigger: str, message: str) -> SafetyTrip:
         logger.warning("safety stop - %s; the robot stays stopped until safety.clear()", message)
