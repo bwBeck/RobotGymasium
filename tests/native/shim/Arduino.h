@@ -63,6 +63,11 @@ class HardwareSerial {
   size_t print(unsigned int n) { return print((unsigned long)n); }
   size_t print(int n) { return print((long)n); }
   size_t print(unsigned char n) { return print((unsigned long)n); }
+  size_t print(double x, int digits = 2) {
+    char text[32];
+    snprintf(text, sizeof(text), "%.*f", digits, x);
+    return print(text);
+  }
   size_t println() { return print("\r\n"); }
   template <typename T>
   size_t println(T value) {

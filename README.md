@@ -365,6 +365,11 @@ ESP32 drops the connection after ~4 s. When the PC disconnects, the ESP32 sends
 * `tests/test_ultrasonic_sketch.py`: compiles `UltrasonicTest.ino` the same way and runs it
   against a fake HC-SR04 with each fault (trigger or echo wire open, flapping contact, stuck
   sensor, nothing in range), checking it names the right one. Needs `g++`.
+* `tests/test_kalman_sketch.py`: compiles `KalmanAccelTest.ino` the same way and runs it
+  against a simulated MPU6050 on a tilted robot that drives and spins, with sensor offsets,
+  noise, gyro bias and track vibration. It checks that linear acceleration reads 0 at rest,
+  that it follows the true acceleration while driving, and that it settles back to 0 after
+  each stop. Needs `g++`.
 * `tests/test_manual_control.py`: the manual-control window driving the fake robot,
   with the window hidden. Skipped where Tk has no display.
 
@@ -417,3 +422,61 @@ header one spot at a time. Failures that follow your hand mark the bad contact. 
 with either of them, or with `GLITCH`, is a contact that keeps making and breaking. The
 summary says which line it is. Re-flash `RoboGym.ino` and set the switch back to "Cam"
 when done.
+
+### IMU readout sketch
+
+`arduino/ImuReadout/ImuReadout.ino` prints the MPU6050's readings and their integrals. Flash it
+in place of `RoboGym.ino`, then open the Serial Monitor or **Serial Plotter** at **115200
+baud**. It samples at 200 Hz and prints 20 lines a second, in the sensor's axes:
+
+```
+t:12.345 ax:-3 ay:5 az:-2 gx:0.01 gy:-0.02 gz:0.00 px:0.4 py:-0.1 pz:0.2 rx:0.0 ry:0.1 rz:-0.3
+```
+
+* `t`: seconds since the last `z` or `r` (since power-up before either).
+* `ax ay az`: acceleration in mm/s². Raw (gravity included) until you send `z`, then with
+  the stationary offset subtracted, so ~0 at rest.
+* `gx gy gz`: rotation rate in deg/s, the gyro bias subtracted after `z`.
+* `px py pz`: double integral of the acceleration since `z` or `r`, in mm.
+* `rx ry rz`: integral of the rotation rate since `z` or `r`, in degrees.
+
+Send `z` when the robot has been still for a second. It averages the last second of
+readings: gravity plus the accelerometer's offset, and the gyro bias. It subtracts that from
+then on and zeroes `t` and the integrals (which only start at the first `z`). It warns if the gyro
+shows the robot moved during that second. `r` zeroes the integrals and `t` only. The motors stay off.
+
+Expect drift. Any leftover offset grows linearly in `r` and with time squared in `p`: 3 mm/s²
+is ~30 mm after 4.5 s. Gravity is subtracted as it was at `z`, so tilting the robot afterwards
+shows up as acceleration (1° ≈ 170 mm/s²). `p` is good for seconds; send `z` again whenever
+the robot is still.
+
+### Accelerometer Kalman filter test sketch
+
+`arduino/KalmanAccelTest/KalmanAccelTest.ino` tries out removing gravity from the MPU6050's
+x/y/z acceleration on the robot itself. Flash it in place of `RoboGym.ino` (switch on
+"Upload"), keep the USB cable in, and open the Serial Monitor at **115200 baud**. Keep the
+robot still for the first second, while it measures the gyro bias and the starting gravity
+vector. Ten times a second it prints the raw reading, the gravity estimate and their
+difference, the linear acceleration, all in mm/s² in the sensor's axes. **With the motors
+stopped, linear x, y and z read 0** (±~40 mm/s²), whatever the robot's tilt.
+
+Send `w`/`s` to drive forward/back for 1 s, `a`/`d` to spin for 1 s, `x` to stop, `+`/`-`
+to change the PWM (starts at 150), `c` to recalibrate and `r` to restart the filter. The
+motors need the battery switched on.
+
+How the filter works. The state is the gravity vector g as the sensor sees it. Each 10 ms:
+
+1. **Predict:** g ← R g, where R is the 3×3 rotation by −ω·dt about the gyro's rate vector
+   ω (Rodrigues' formula). Gravity is fixed in the world, so in sensor axes it turns against
+   the robot.
+2. **Update:** g moves towards the accelerometer reading by the Kalman gain. The
+   measurement noise is small once the PWM has been 0 for 300 ms: the reading is then
+   gravity alone, and g locks onto it within ~0.3 s, the sensor's own offset included.
+   While driving, the noise is huge, so g follows the gyro and the drive's acceleration
+   isn't mistaken for gravity.
+3. **Output:** linear = reading − g.
+
+The covariances are multiples of the identity, and rotations keep them so, which makes the
+gain a single number. That keeps it fast on the UNO. A limit: the accelerometer's fixed
+offset (~0.1–0.3 m/s²) gets turned along with gravity during a spin. Right after a big turn
+linear can read a few hundred mm/s² until the robot has been still ~0.5 s.
