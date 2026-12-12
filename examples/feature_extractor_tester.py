@@ -74,6 +74,7 @@ MODELS = {
 }
 
 PLOT_SAMPLES = 300  # embedding similarity history shown in the plot
+TIMING_SAMPLES = 100  # frames the processing-time average and p95 are taken over
 
 # Colormaps as anchor colors, interpolated linearly.
 _HEAT = np.array([[0, 0, 4], [87, 16, 110], [188, 55, 84], [249, 142, 9], [252, 255, 164]], np.float32)
@@ -117,6 +118,18 @@ def pick_device(name: str) -> str:
 # ------------------------------------------------------------------ encoders
 
 
+@dataclass
+class Timing:
+    """Milliseconds spent on one frame, per stage."""
+    preprocess: float  # resize, to the device, normalize
+    model: float  # the encoder's forward pass
+    to_cpu: float  # embedding and feature map back to numpy
+
+    @property
+    def total(self) -> float:
+        return self.preprocess + self.model + self.to_cpu
+
+
 class Extractor:
     """A frozen encoder: uint8 RGB frame -> (embedding (D,), feature map (h, w, C))."""
 
@@ -142,6 +155,7 @@ class Extractor:
         self._torch = torch
         self._mean = torch.tensor(IMAGENET_MEAN, device=device).view(1, 3, 1, 1)
         self._std = torch.tensor(IMAGENET_STD, device=device).view(1, 3, 1, 1)
+        self.timing = Timing(0.0, 0.0, 0.0)
 
     def input_size(self, frame_shape: tuple[int, ...]) -> tuple[int, int]:
         """(height, width) the frame is resized to: keeps its aspect, multiples of the stride."""
@@ -149,12 +163,33 @@ class Extractor:
         width = max(3, round(self.input_height * w / h / self.stride)) * self.stride
         return self.input_height, width
 
+    def _sync(self) -> None:
+        """Waits for the device's queued work, so a stage's time is its own (CUDA/MPS run async)."""
+        if self.device.startswith("cuda"):
+            self._torch.cuda.synchronize(self.device)
+        elif self.device.startswith("mps"):
+            self._torch.mps.synchronize()
+
     def __call__(self, rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Encodes a frame; the time of each stage, in ms, is left in self.timing."""
         torch = self._torch
+        t0 = time.perf_counter()
         height, width = self.input_size(rgb.shape)
         img = np.array(resize(rgb, (width, height)))  # writable copy for torch.from_numpy
         x = torch.from_numpy(img).to(self.device).permute(2, 0, 1).unsqueeze(0).float().div_(255.0)
         x = (x - self._mean) / self._std
+        self._sync()
+        t1 = time.perf_counter()
+        emb, fmap = self._forward(x, height, width)
+        self._sync()
+        t2 = time.perf_counter()
+        out = emb.float().cpu().numpy(), fmap.float().contiguous().cpu().numpy()
+        t3 = time.perf_counter()
+        self.timing = Timing(preprocess=(t1 - t0) * 1e3, model=(t2 - t1) * 1e3, to_cpu=(t3 - t2) * 1e3)
+        return out
+
+    def _forward(self, x, height: int, width: int):
+        torch = self._torch
         with torch.inference_mode():
             if self._dino:
                 out = self._body.forward_features(x)
@@ -164,7 +199,7 @@ class Extractor:
                 f = self._body(x)[0]  # (C, h, w)
                 emb = f.mean(dim=(1, 2))
                 fmap = f.permute(1, 2, 0)
-            return emb.float().cpu().numpy(), fmap.float().contiguous().cpu().numpy()
+            return emb, fmap
 
 
 # ------------------------------------------------------------------ analysis
@@ -205,7 +240,7 @@ class Result:
     sim_ref: float  # ... and to the reference frame's
     channels: int  # C of the feature map
     input_size: tuple[int, int]
-    infer_ms: float
+    timing: Timing
     pca_explained: np.ndarray
     epoch: int  # increments with every model (re)load
     stamp: float
@@ -278,7 +313,7 @@ class FeatureWorker:
         self._query_uv: tuple[float, float] | None = None
         self._prev: np.ndarray | None = None
         self._sim_prev: float | None = None
-        self._encoded: tuple[np.ndarray, np.ndarray, np.ndarray, float] | None = None
+        self._encoded: tuple[np.ndarray, np.ndarray, np.ndarray, Timing] | None = None
         self._ref: np.ndarray | None = None
 
     def _run(self) -> None:
@@ -301,9 +336,8 @@ class FeatureWorker:
             try:
                 if new:
                     last_frame = frame
-                    t0 = time.perf_counter()
                     emb, fmap = self.extractor(frame)
-                    self._encoded = (frame, emb, fmap, (time.perf_counter() - t0) * 1000.0)
+                    self._encoded = (frame, emb, fmap, self.extractor.timing)
                 # A click, refit or new reference with no new frame (paused, or a still
                 # view): redo the analysis on the last frame's features.
                 self.result = self._analyse(*self._encoded, new_frame=new)
@@ -338,7 +372,7 @@ class FeatureWorker:
         with self._lock:
             return self._refit or self._set_ref or self._query_req is not None
 
-    def _analyse(self, frame: np.ndarray, emb: np.ndarray, fmap: np.ndarray, infer_ms: float,
+    def _analyse(self, frame: np.ndarray, emb: np.ndarray, fmap: np.ndarray, timing: Timing,
                  new_frame: bool) -> Result:
         h, w, c = fmap.shape
         feats = fmap.reshape(-1, c).astype(np.float32)
@@ -378,7 +412,7 @@ class FeatureWorker:
             self._ref = e
         return Result(frame=frame, pca=pca, heat=heat, heat_title=heat_title, query=self._query_uv,
                       embedding=emb, channels=c, sim_prev=sim_prev, sim_ref=float(e @ self._ref),
-                      input_size=self.extractor.input_size(frame.shape), infer_ms=infer_ms,
+                      input_size=self.extractor.input_size(frame.shape), timing=timing,
                       pca_explained=self._pca.explained, epoch=self.epoch, stamp=time.monotonic())
 
 
@@ -398,6 +432,7 @@ class TesterApp:
         self._fps = 0.0
         self._last_frame_stamp = 0.0
         self._history: deque[tuple[float | None, float]] = deque(maxlen=PLOT_SAMPLES)
+        self._timings: deque[Timing] = deque(maxlen=TIMING_SAMPLES)
         self._photos: dict[str, tk.PhotoImage] = {}
         self._closed = False
 
@@ -452,12 +487,15 @@ class TesterApp:
         self.plot = tk.Canvas(outer, width=self.plot_w, height=self.plot_h, bg="white", highlightthickness=0)
         self.plot.grid(row=4, column=1, columnspan=2, sticky="nw")
 
+        self.timing_var = tk.StringVar(value="Processing time: -")
+        ttk.Label(outer, textvariable=self.timing_var, font=bold, justify="left").grid(
+            row=5, column=0, columnspan=3, sticky="w", pady=(8, 0))
         self.status_var = tk.StringVar()
-        ttk.Label(outer, textvariable=self.status_var, justify="left").grid(row=5, column=0, columnspan=3,
-                                                                           sticky="w", pady=(8, 0))
+        ttk.Label(outer, textvariable=self.status_var, justify="left").grid(row=6, column=0, columnspan=3,
+                                                                           sticky="w", pady=(4, 0))
         ttk.Label(outer, text="Click an image: query that patch.  Right click / C: clear.  R: set reference.  "
                               "P: refit PCA.  Space: pause.  Esc: quit.", foreground="#666666").grid(
-            row=6, column=0, columnspan=3, sticky="w")
+            row=7, column=0, columnspan=3, sticky="w")
 
         root.bind("<Key-r>", lambda _e: worker.set_reference())
         root.bind("<Key-p>", lambda _e: worker.refit_pca())
@@ -514,6 +552,7 @@ class TesterApp:
         if r.epoch != self._epoch:
             self._epoch = r.epoch
             self._history.clear()
+            self._timings.clear()
             self._fps = 0.0
             self._last_frame_stamp = r.stamp
         elif new_frame:
@@ -543,6 +582,7 @@ class TesterApp:
         self.titles["emb"].set(f"Embedding: {d} values, |e| = {np.linalg.norm(r.embedding):.1f}")
 
         if new_frame:
+            self._timings.append(r.timing)
             self._history.append((r.sim_prev, r.sim_ref))
         elif self._history:
             self._history[-1] = (r.sim_prev, r.sim_ref)  # e.g. a new reference
@@ -597,7 +637,7 @@ class TesterApp:
             h, w = r.heat.shape
             lines.append(f"{ext.name} on {worker.device}: {ext.params / 1e6:.1f} M params, frozen | "
                          f"input {iw}x{ih} -> feature map {w}x{h}x{r.channels}, "
-                         f"embedding {r.embedding.size} | {r.infer_ms:.0f} ms/frame, {self._fps:.1f} fps"
+                         f"embedding {r.embedding.size} | {self._fps:.1f} fps shown"
                          + ("  (paused)" if worker.paused else ""))
             lines.append(ext.description)
         else:
@@ -605,21 +645,46 @@ class TesterApp:
         if worker.error:
             lines.append(f"error: {worker.error}")
         self.status_var.set("\n".join(lines))
+        self.timing_var.set(self._timing_text() if r is not None and not worker.loading else "Processing time: -")
+
+    def _timing_text(self) -> str:
+        """Last frame's time per stage, with the mean and 95th percentile over recent frames."""
+        if not self._timings:
+            return "Processing time: -"
+        last = self._timings[-1]
+
+        def stat(name: str) -> str:
+            v = np.array([getattr(t, name) for t in self._timings])
+            return f"{getattr(last, name):.1f} ms (avg {v.mean():.1f}, p95 {np.percentile(v, 95):.1f})"
+
+        mean_total = float(np.mean([t.total for t in self._timings]))
+        return (f"Processing time - model: {stat('model')}  |  preprocess: {stat('preprocess')}  |  "
+                f"to CPU: {stat('to_cpu')}  |  total: {stat('total')} = max {1000.0 / max(mean_total, 1e-6):.0f} fps "
+                f"(last {len(self._timings)} frames)")
 
 
 # ---------------------------------------------------------------------- main
 
 
+RETRY_S = 2.0  # wait between connection attempts
+
+
 def connect(env: RoboGym) -> str:
-    """Connects and stops the robot; falls back to the camera alone if only that answers."""
-    try:
-        _, info = env.reset(options={"calibrate_gyro": False})
-        return f"Robot connected and stopped, battery {info['battery_v']:.2f} V."
-    except RobotConnectionError as exc:
-        if env.render() is None:
-            raise
-        logger.warning("robot control link down, camera only: %s", str(exc).splitlines()[0])
-        return "Robot control link down: camera only."
+    """Connects and stops the robot; falls back to the camera alone if only that answers.
+
+    Waits, retrying every RETRY_S seconds, until the robot or its camera answers (Ctrl+C quits).
+    """
+    while True:
+        try:
+            _, info = env.reset(options={"calibrate_gyro": False})
+            return f"Robot connected and stopped, battery {info['battery_v']:.2f} V."
+        except RobotConnectionError as exc:
+            first_line = str(exc).splitlines()[0]
+            if env.render() is not None:
+                logger.warning("robot control link down, camera only: %s", first_line)
+                return "Robot control link down: camera only."
+            logger.warning("%s - retrying in %.0f s (Ctrl+C to quit)", first_line, RETRY_S)
+            time.sleep(RETRY_S)
 
 
 def main() -> None:
@@ -656,9 +721,9 @@ def main() -> None:
         stack.callback(env.close)
         try:
             robot_status = connect(env)
-        except RobotConnectionError as exc:
+        except KeyboardInterrupt:
             root.destroy()
-            parser.exit(1, f"{exc}\n")
+            parser.exit(1, "gave up waiting for the robot\n")
         worker = FeatureWorker(env, args.model, device, args.input_height)
         worker.start()
         stack.callback(worker.stop)  # runs before env.close
