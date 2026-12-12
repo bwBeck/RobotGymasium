@@ -105,7 +105,7 @@ def test_sketch_reports_sensors_and_motion(env):
     assert info["accel_raw"] == pytest.approx([0.180, -0.096, 9.878], abs=0.002)
     assert not obs["accel"].any()  # the reset's at-rest reading is the zero point
 
-    obs, _, _, _, info = env.step([0.8, 0.8])
+    obs, _, _, _, info = env.step_tracks([0.8, 0.8])
     dx, dy, dth = obs["delta_pose"]
     # Motor model from rest: PWM 204 at 7.9 V -> ~2.48 rev/s with an 80 ms lag -> ~0.55 turns.
     assert obs["motor_turns"][0] == pytest.approx(0.55, rel=0.15)
@@ -116,7 +116,7 @@ def test_sketch_reports_sensors_and_motion(env):
     # The chip pushes +x while both tracks drive forward: it shows up as forward accel.
     assert obs["accel"][0] > 0.3 and abs(obs["accel"][1]) < 0.01 and abs(obs["accel"][2]) < 0.01
 
-    obs, *_ = env.step([-0.8, 0.8])  # turn left
+    obs, *_ = env.step_tracks([-0.8, 0.8])  # turn left
     assert obs["delta_pose"][2] > 0.3
     assert obs["motor_turns"][0] < 0 < obs["motor_turns"][1]
 
@@ -125,7 +125,7 @@ def test_sketch_timestamps_survive_the_micros_wraparound(env):
     env.reset()
     times = []
     for _ in range(12):  # ~4 s: micros() wraps during this loop
-        obs, _, _, _, info = env.step([0.0, 0.0])
+        obs, _, _, _, info = env.step_tracks([0.0, 0.0])
         times.append(info["robot_time"])
         assert 0.2 < obs["robot_dt"][0] < 1.0
     assert any(b < a for a, b in zip(times, times[1:])), "micros() should have wrapped"
@@ -136,11 +136,11 @@ def test_sketch_watchdog_stops_the_motors(robot):
                   reset_settle_time=0.05, action_duration=0.05, hold_timeout=0.2, **DIRECT)
     try:
         env.reset()
-        env.step([0.6, 0.6])
+        env.step_tracks([0.6, 0.6])
         time.sleep(0.6)
-        obs, _, _, _, info = env.step([0.0, 0.0])
+        obs, _, _, _, info = env.step_tracks([0.0, 0.0])
         assert info["watchdog_stopped"]
-        _, _, _, _, info = env.step([0.0, 0.0])
+        _, _, _, _, info = env.step_tracks([0.0, 0.0])
         assert not info["watchdog_stopped"]  # latched for one packet only
     finally:
         env.close()
@@ -170,7 +170,7 @@ def test_sketch_reports_no_reading_once_the_echo_line_sticks_high(native_sketch)
         obs, info = env.reset()  # connects within the first ~2 s, before the line sticks
         assert info["distance_valid"] and obs["distance"][0] == pytest.approx(1.0, abs=0.03)
         time.sleep(3.0)
-        obs, _, _, _, info = env.step([0.0, 0.0])
+        obs, _, _, _, info = env.step_tracks([0.0, 0.0])
         assert not info["distance_valid"]
         assert obs["distance"][0] == pytest.approx(env.max_distance)  # the env's no-reading value
     finally:

@@ -34,7 +34,7 @@ def test_reset_returns_zero_deltas_and_configures_the_camera(fake, make_env):
 def test_forward_and_spin_show_up_in_the_observation(make_env):
     env = make_env(action_duration=0.15)
     env.reset()
-    obs, reward, terminated, truncated, info = env.step([0.8, 0.8])
+    obs, reward, terminated, truncated, info = env.step_tracks([0.8, 0.8])
     assert (reward, terminated, truncated) == (0.0, False, False)
     dx, dy, dth = obs["delta_pose"]
     assert dx > 0.01 and abs(dy) < 1e-3 and abs(dth) < 1e-3
@@ -42,7 +42,7 @@ def test_forward_and_spin_show_up_in_the_observation(make_env):
     assert info["pwm"] == (204, 204)
 
     for _ in range(2):
-        obs, *_ = env.step([-0.8, 0.8])  # left track back, right forward = turn left
+        obs, *_ = env.step_tracks([-0.8, 0.8])  # left track back, right forward = turn left
     assert obs["delta_pose"][2] > 0.1  # counter-clockwise is positive
     assert obs["motor_turns"][0] < 0 < obs["motor_turns"][1]
 
@@ -55,7 +55,7 @@ def test_deltas_add_up_to_the_cumulative_odometry(make_env):
     position = np.zeros(2)
     robot_time = 0.0
     for action in ([0.7, 0.7], [0.3, 0.9], [0.9, 0.9], [-0.5, 0.5], [0.6, 0.6]):
-        obs, _, _, _, info = env.step(action)
+        obs, _, _, _, info = env.step_tracks(action)
         dx, dy, dth = obs["delta_pose"]
         c, s = math.cos(heading), math.sin(heading)
         position += (c * dx - s * dy, s * dx + c * dy)  # back into the odometry frame
@@ -74,13 +74,13 @@ def test_accel_is_the_mean_acceleration_with_the_rest_reading_removed(make_env):
     obs, info = env.reset()
     # Raw: gravity on z plus the simulated chip offsets; the observation subtracts it.
     assert info["accel_raw"] == pytest.approx([0.12, -0.08, 9.81 + 0.15], abs=0.05)
-    obs, *_ = env.step([0.8, 0.8])  # speeding up from standstill
+    obs, *_ = env.step_tracks([0.8, 0.8])  # speeding up from standstill
     assert obs["accel"][0] > 0.8 and abs(obs["accel"][1]) < 0.1 and abs(obs["accel"][2]) < 0.1
-    env.step([0.8, 0.8])
-    obs, *_ = env.step([0.0, 0.0])  # braking
+    env.step_tracks([0.8, 0.8])
+    obs, *_ = env.step_tracks([0.0, 0.0])  # braking
     assert obs["accel"][0] < -0.8
     for _ in range(3):
-        obs, *_ = env.step([0.0, 0.0])  # parked
+        obs, *_ = env.step_tracks([0.0, 0.0])  # parked
     assert np.abs(obs["accel"]).max() < 0.05
 
 
@@ -91,7 +91,7 @@ def test_imu_forward_maps_the_chip_axes_to_the_robot(fake):
                       calibration=RobotCalibration(imu_forward="-y"))
         try:
             env.reset()
-            obs, *_ = env.step([0.8, 0.8])
+            obs, *_ = env.step_tracks([0.8, 0.8])
             assert obs["accel"][0] > 0.8 and abs(obs["accel"][1]) < 0.1
         finally:
             env.close()
@@ -110,7 +110,7 @@ def test_old_sketch_without_accelerometer_still_works(caplog):
         env = RoboGym(**fake.env_kwargs(), **FAST, camera="none")
         try:
             obs, info = env.reset()
-            obs, *_ = env.step([0.5, 0.5])
+            obs, *_ = env.step_tracks([0.5, 0.5])
             assert not obs["accel"].any() and info["accel_raw"] is None
             assert obs["delta_pose"][0] > 0  # everything else still works
             assert "reflash" in caplog.text
@@ -121,7 +121,7 @@ def test_old_sketch_without_accelerometer_still_works(caplog):
 def test_camera_view_changes_when_the_robot_turns(make_env):
     env = make_env(action_duration=0.3)
     obs0, _ = env.reset()
-    obs, *_ = env.step([-1.0, 1.0])
+    obs, *_ = env.step_tracks([-1.0, 1.0])
     diff = np.abs(obs["image"].astype(int) - obs0["image"].astype(int)).mean()
     assert diff > 5
 
@@ -136,17 +136,17 @@ def test_calibration_and_hold_timeout_are_sent_to_the_robot(fake, make_env):
     assert (robot.deadband, robot.tau, robot.track_width) == (30, 0.05, 0.2)
     assert robot.circumference == pytest.approx(math.pi * 0.05)
     assert robot.hold_timeout == pytest.approx(0.8)
-    obs, *_ = env.step([-0.8, 0.8])
+    obs, *_ = env.step_tracks([-0.8, 0.8])
     assert obs["delta_pose"][2] < 0  # gyro_sign=-1 flips the heading
 
 
 def test_robot_stops_by_itself_when_the_agent_goes_quiet(fake, make_env):
     env = make_env(hold_timeout=0.2, action_duration=0.05)
     env.reset()
-    env.step([0.5, 0.5])
+    env.step_tracks([0.5, 0.5])
     time.sleep(0.5)
     assert fake.robot.cmd == [0, 0]
-    _, _, _, _, info = env.step([0.0, 0.0])
+    _, _, _, _, info = env.step_tracks([0.0, 0.0])
     assert info["watchdog_stopped"]
 
 
@@ -154,7 +154,7 @@ def test_heartbeats_keep_the_bridge_connection_alive_while_idle(fake, make_env):
     env = make_env()
     env.reset()
     time.sleep(5.5)  # the ESP32 drops silent clients after ~4 s
-    env.step([0.0, 0.0])
+    env.step_tracks([0.0, 0.0])
     assert fake.bridge.heartbeat_drops == 0
     assert fake.bridge.clients_served == 1
 
@@ -162,9 +162,9 @@ def test_heartbeats_keep_the_bridge_connection_alive_while_idle(fake, make_env):
 def test_reconnects_after_the_connection_drops(fake, make_env):
     env = make_env()
     env.reset()
-    env.step([0.5, 0.5])
+    env.step_tracks([0.5, 0.5])
     fake.bridge.drop_client()
-    obs, *_ = env.step([0.5, 0.5])
+    obs, *_ = env.step_tracks([0.5, 0.5])
     assert fake.bridge.clients_served == 2
     assert obs["delta_pose"][0] > 0  # odometry carried across the reconnect
 
@@ -183,7 +183,7 @@ def test_retries_a_command_the_robot_never_answered():
         env = RoboGym(**fake.env_kwargs(), **FAST, camera="none", timeout=0.3)
         try:
             env.reset()  # its first A frame (the stop) is swallowed
-            obs, *_ = env.step([0.5, 0.5])
+            obs, *_ = env.step_tracks([0.5, 0.5])
             assert obs["delta_pose"][0] > 0
         finally:
             env.close()
@@ -192,14 +192,14 @@ def test_retries_a_command_the_robot_never_answered():
 def test_detects_a_robot_reboot_and_restores_the_calibration(fake, make_env):
     env = make_env(calibration=RobotCalibration(max_rpm=150))
     env.reset()
-    env.step([0.5, 0.5])
+    env.step_tracks([0.5, 0.5])
     fake.robot.reboot()
     assert fake.robot.max_rps == pytest.approx(3.0)  # back to the sketch default
-    obs, _, _, _, info = env.step([0.5, 0.5])
+    obs, _, _, _, info = env.step_tracks([0.5, 0.5])
     assert info["robot_rebooted"]
     assert not obs["delta_pose"].any() and obs["robot_dt"][0] == 0.0
     assert fake.robot.max_rps == pytest.approx(2.5)
-    _, _, _, _, info = env.step([0.5, 0.5])
+    _, _, _, _, info = env.step_tracks([0.5, 0.5])
     assert not info["robot_rebooted"]
 
 
@@ -227,20 +227,20 @@ def test_render_rgb_array_returns_the_full_camera_frame(make_env):
 def test_action_mapping_with_min_pwm_and_clipping(make_env):
     env = make_env(camera="none", min_pwm=60, max_pwm=200, action_duration=0.0)
     env.reset()
-    assert env.step([0.5, -1.0])[4]["pwm"] == (130, -200)
-    assert env.step([0.0, 0.0])[4]["pwm"] == (0, 0)
-    assert env.step(np.array([2.0, -3.0]))[4]["pwm"] == (200, -200)
+    assert env.step_tracks([0.5, -1.0])[4]["pwm"] == (130, -200)
+    assert env.step_tracks([0.0, 0.0])[4]["pwm"] == (0, 0)
+    assert env.step_tracks(np.array([2.0, -3.0]))[4]["pwm"] == (200, -200)
 
 
 def test_pwm_deadzone_stops_tracks_below_it(fake, make_env):
     env = make_env(camera="none", pwm_deadzone=120, action_duration=0.0)  # no smoothing
     env.reset()
-    _, _, _, _, info = env.step([0.4, -0.4])  # +-102: both inside the deadzone
+    _, _, _, _, info = env.step_tracks([0.4, -0.4])  # +-102: both inside the deadzone
     assert info["pwm"] == (0, 0) and fake.robot.cmd == [0, 0]
     assert info["pwm_target"] == (102, -102)  # the action itself isn't cut
-    _, _, _, _, info = env.step([0.47, -0.5])  # 120 is not below 120; -128 is outside
+    _, _, _, _, info = env.step_tracks([0.47, -0.5])  # 120 is not below 120; -128 is outside
     assert info["pwm"] == (120, -128) and fake.robot.cmd == [120, -128]
-    assert env.step([0.46, 1.0])[4]["pwm"] == (0, 255)  # 117 -> 0, one track at a time
+    assert env.step_tracks([0.46, 1.0])[4]["pwm"] == (0, 255)  # 117 -> 0, one track at a time
 
 
 def test_action_smoothing_ramps_the_pwm(fake, make_env):
@@ -248,21 +248,21 @@ def test_action_smoothing_ramps_the_pwm(fake, make_env):
     env.reset()
     sent = []
     for action in [[1.0, 1.0]] * 3 + [[0.0, -1.0]] * 2:
-        _, _, _, _, info = env.step(action)
+        _, _, _, _, info = env.step_tracks(action)
         sent.append(info["pwm"])
         assert fake.robot.cmd == list(info["pwm"])  # what the robot got
     assert info["pwm_target"] == (0, -255)  # the action's PWM, before smoothing
     # 255 * (1/2, 3/4, 7/8), then each track halves its way to the new target.
     assert sent == [(128, 128), (191, 191), (223, 223), (112, -16), (56, -135)]
     env.reset()  # the robot is stopped: start again from 0
-    assert env.step([1.0, 1.0])[4]["pwm"] == (128, 128)
+    assert env.step_tracks([1.0, 1.0])[4]["pwm"] == (128, 128)
 
 
 def test_deadzone_comes_after_the_smoothing(make_env):
     env = make_env(camera="none", action_smoothing=0.5, pwm_deadzone=120, action_duration=0.0)
     env.reset()
     plan = [[0.8, 0.8]] * 3 + [[0.4, 0.4]] * 3 + [[0.0, 0.0]]
-    steps = [env.step(action)[4] for action in plan]
+    steps = [env.step_tracks(action)[4] for action in plan]
     # Towards 204: smoothed 102 (-> 0), 153, 178.5. Then towards 102, which is inside the
     # deadzone but is smoothed first: 140, 121, then 111.6 (-> 0). Cutting the action
     # before smoothing would have dropped straight to 0 instead. Stopping: 55.8 -> 0.
@@ -273,11 +273,11 @@ def test_deadzone_comes_after_the_smoothing(make_env):
 def test_smoothing_restarts_once_the_robot_stopped_itself(fake, make_env):
     env = make_env(camera="none", action_smoothing=0.5, hold_timeout=0.2, action_duration=0.0)
     env.reset()
-    env.step([1.0, 1.0])
-    assert env.step([1.0, 1.0])[4]["pwm"] == (191, 191)
+    env.step_tracks([1.0, 1.0])
+    assert env.step_tracks([1.0, 1.0])[4]["pwm"] == (191, 191)
     time.sleep(0.5)  # the agent pauses: the robot's hold timeout stops it
     assert fake.robot.cmd == [0, 0]
-    assert env.step([1.0, 1.0])[4]["pwm"] == (128, 128)  # ramps up from rest, no jump to 223
+    assert env.step_tracks([1.0, 1.0])[4]["pwm"] == (128, 128)  # ramps up from rest, no jump to 223
 
 
 def test_invalid_use_is_rejected(make_env):
@@ -304,8 +304,32 @@ def test_reward_and_termination_hooks(make_env):
         terminated_fn=lambda obs, info: obs["distance"][0] < 5.0,
     )
     env.reset()
-    _, reward, terminated, _, _ = env.step([1.0, 1.0])
+    _, reward, terminated, _, _ = env.step([1.0, 0.0])
     assert reward > 0 and terminated
+
+
+@pytest.mark.parametrize("action, tracks", [
+    ([0.0, 0.7], [0.0, 0.0]),
+    ([0.8, 0.0], [0.8, 0.8]),
+    ([1.0, 0.5], [1.0 - 2.0 * math.sin(0.5), 1.0]),  # theta > 0: left is the inner track
+    ([1.0, -0.5], [1.0, 1.0 - 2.0 * math.sin(0.5)]),  # theta < 0: swapped
+    ([0.5, 1.0], [0.5 - math.sin(1.0), 0.5]),
+    ([2.0, -3.0], [1.0, 1.0 - 2.0 * math.sin(1.0)]),  # clipped to the action space
+    ([-0.5, 0.3], [0.0, 0.0]),  # no reverse
+])
+def test_action_to_tracks(action, tracks):
+    np.testing.assert_allclose(RoboGym.action_to_tracks(action), tracks, atol=1e-6)
+
+
+def test_step_drives_the_tracks_from_magnitude_and_theta(make_env):
+    env = make_env(camera="none", action_duration=0.0)  # DIRECT: no smoothing, no deadzone
+    env.reset()
+    assert env.step([0.5, 0.0])[4]["pwm"] == (128, 128)
+    left = round(255 * (1.0 - 2.0 * math.sin(0.25)))
+    assert env.step([1.0, 0.25])[4]["pwm"] == (left, 255)  # turns left
+    assert env.step([1.0, -0.25])[4]["pwm"] == (255, left)  # turns right
+    with pytest.raises(ValueError):
+        env.step_tracks([0.0, 0.0, 0.0])
 
 
 def test_passes_the_gymnasium_env_checker(fake):

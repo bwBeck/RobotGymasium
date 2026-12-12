@@ -282,7 +282,7 @@ class EnvRunner(threading.Thread):
                 continue
             self._clear_safety_if_requested()
             action = self.shared.action()
-            obs, _, terminated, truncated, info = self.env.step(action)
+            obs, _, terminated, truncated, info = self.env.step_tracks(action)
             now = time.monotonic()
             step_rate = 1.0 / max(now - last, 1e-6)
             rate = step_rate if rate == 0.0 else 0.8 * rate + 0.2 * step_rate

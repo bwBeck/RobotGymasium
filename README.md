@@ -8,7 +8,7 @@ from robotgym import RoboGym
 
 env = RoboGym()                       # PC joined to the robot's "ELEGOO-xxxxxxxx" WiFi
 obs, info = env.reset()
-obs, reward, terminated, truncated, info = env.step([0.5, 0.5])   # [left, right] track speed
+obs, reward, terminated, truncated, info = env.step([0.5, 0.0])   # [magnitude 0..1, theta -1..1]
 env.close()
 ```
 
@@ -17,7 +17,22 @@ It has two halves:
 * **`arduino/RoboGym/RoboGym.ino`**, the robot side, flashed to the tank's Arduino UNO.
   It drives the tracks and reports the robot's sensors.
 * **`robotgym`**, a Python package containing the `RoboGym` class (a `gymnasium.Env`).
-  `step(action)` sends the motor speeds and returns once the robot has reported back.
+  `step(action)` turns `[magnitude, theta]` into track speeds, sends them and returns
+  once the robot has reported back.
+
+### Action
+
+`[magnitude, theta]`: `magnitude` in 0..1 sets the speed, `theta` in -1..1 the steering.
+`RoboGym.action_to_tracks` turns it into the `[left, right]` track speeds:
+
+| theta | left | right |
+|---|---|---|
+| > 0 (turn left) | m − 2·m·sin(theta) | m |
+| ≤ 0 (turn right) | m | m − 2·m·sin(\|theta\|) |
+
+`theta = ±1` runs the inner track backwards at 1 − 2·sin(1) ≈ −0.68 of the outer one. The
+action can't reverse; `env.step_tracks([left, right])` sends raw track speeds (−1..1) for
+calibration and manual control.
 
 ## How the pieces talk
 
@@ -277,6 +292,25 @@ drive instead of sitting in the motor deadband), `--action-duration`, `--pwm-dea
 `--smoothing 0.5` (0 turns either off), `--no-safety`, `--no-recover` (latch safety stops
 until Clear instead of backing out, see *Recovery*). It needs
 tkinter, which ships with Python. On Debian/Ubuntu: `sudo apt install python3-tk`.
+
+## Frozen feature extractors
+
+`examples/feature_extractor_tester.py` shows what frozen pretrained vision encoders (PVRs)
+make of the live camera, to help pick an image encoder for a policy:
+
+```bash
+pip install -e ".[pvr]"                                   # torch + torchvision
+python examples/feature_extractor_tester.py               # DINOv2 ViT-S/14 on the robot
+python examples/feature_extractor_tester.py --fake --model mobilenet_v3_small
+```
+
+Models: `dinov2_vits14`, `dinov2_vits14_reg`, `dinov2_vitb14` (torch.hub; the first run
+downloads them, so be online before joining the robot's WiFi), `mobilenet_v3_small`,
+`mobilenet_v3_large`, `resnet18` (torchvision, ImageNet), switchable in the window. It
+shows the frame, a PCA-to-RGB view of the spatial features, the cosine similarity of every
+patch to one you click (the query stays fixed across frames), the embedding vector, and a
+plot of how similar the embedding stays to the previous frame and to a reference frame.
+The robot isn't driven; the window only reads the camera.
 
 ## Calibration
 

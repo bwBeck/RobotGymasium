@@ -79,7 +79,7 @@ def imu_rotation(calibration: RobotCalibration) -> np.ndarray:
 class RoboGym(gym.Env):
     """Gymnasium environment for the ELEGOO Conqueror robot tank.
 
-    ``step(action)`` sends the track speeds to the robot, which applies them for
+    ``step(action)`` turns the action into track speeds and sends them to the robot, which applies them for
     ``action_duration`` seconds and then replies with its sensor packet. The camera
     frame comes straight from the ESP32 module. Observation (``spaces.Dict``):
 
@@ -97,8 +97,17 @@ class RoboGym(gym.Env):
                             reset (so ~0 when still; raw value in info)
     ===========  =========  ====================================================
 
-    Action: ``Box(-1, 1, (2,))`` = [left, right] track speed, sign = direction. Each step
-    turns it into the PWM the robot gets, per track:
+    Action: ``Box([0, -1], [1, 1])`` = [magnitude, theta]. ``magnitude`` (0..1) sets the
+    speed, ``theta`` (-1..1) the steering; :meth:`action_to_tracks` turns them into the
+    [left, right] track speeds::
+
+        theta >= 0:  left = m - 2 m sin(theta),  right = m    (turns left)
+        theta <  0:  left = m,  right = m - 2 m sin(|theta|)  (turns right)
+
+    so theta = 0 drives straight ahead and +-1 drives the inner track backwards at
+    ``1 - 2 sin(1)`` = -0.68 of the outer one. The action can't reverse; use
+    :meth:`step_tracks` to send raw [left, right] speeds (calibration, manual control).
+    Each step turns the track speeds into the PWM the robot gets, per track:
 
     1. scale to PWM (``min_pwm``..``max_pwm``);
     2. smooth: ``s = action_smoothing * s + (1 - action_smoothing) * pwm``, so the robot
@@ -177,8 +186,8 @@ class RoboGym(gym.Env):
                 Frames are resized to ``image_shape`` either way.
             image_shape: (height, width) of the observation image.
             action_duration: seconds each action runs before the robot reports back.
-            max_pwm: PWM for an action of +-1.
-            min_pwm: PWM for the smallest non-zero action - set it near the motor
+            max_pwm: PWM for a track speed of +-1.
+            min_pwm: PWM for the smallest non-zero track speed - set it near the motor
                 deadband so small actions still move the robot (0 = linear mapping).
             pwm_deadzone: a smoothed track PWM whose magnitude is below this is sent as 0
                 (0 = off). It applies after the smoothing, not to the action itself. Unlike
@@ -258,7 +267,7 @@ class RoboGym(gym.Env):
         obs_spaces["accel"] = spaces.Box(-np.inf, np.inf, (3,), np.float32)
         imu_rotation(self.calibration)  # reject a bad imu_forward now, not mid-episode
         self.observation_space = spaces.Dict(obs_spaces)
-        self.action_space = spaces.Box(-1.0, 1.0, (2,), np.float32)
+        self.action_space = spaces.Box(np.array([0.0, -1.0], np.float32), np.array([1.0, 1.0], np.float32))
 
         self._link: RobotLink | None = None
         self._camera: StreamCamera | SnapshotCamera | None = None
@@ -319,14 +328,44 @@ class RoboGym(gym.Env):
             self.render()
         return obs, info
 
-    def step(self, action):
-        if self._needs_reset:
-            raise gym.error.ResetNeeded("call reset() before step()")
+    @staticmethod
+    def action_to_tracks(action) -> np.ndarray:
+        """[magnitude, theta] -> [left, right] track speeds (each -1..1), see the class doc.
+
+        Out-of-range values are clipped to the action space first.
+        """
         a = np.asarray(action, dtype=np.float32).reshape(-1)
         if a.shape != (2,) or not np.all(np.isfinite(a)):
             raise ValueError(f"action must be two finite numbers, got {action!r}")
+        m = float(np.clip(a[0], 0.0, 1.0))
+        theta = float(np.clip(a[1], -1.0, 1.0))
+        inner = m - 2.0 * m * math.sin(abs(theta))
+        left, right = (inner, m) if theta > 0 else (m, inner)
+        return np.array([left, right], dtype=np.float32)
+
+    def step(self, action):
+        """Runs one [magnitude, theta] action; see the class doc."""
+        if self._needs_reset:
+            raise gym.error.ResetNeeded("call reset() before step()")
+        a = np.asarray(action, dtype=np.float32).reshape(-1)
+        tracks = self.action_to_tracks(a)  # validates
+        return self._step_tracks(tracks, np.clip(a, self.action_space.low, self.action_space.high))
+
+    def step_tracks(self, tracks):
+        """Like :meth:`step`, but with raw [left, right] track speeds (each -1..1, sign =
+        direction) instead of an action, so it can reverse and spin on the spot. Meant for
+        calibration and manual control; ``reward_fn`` gets the track speeds as its action."""
+        if self._needs_reset:
+            raise gym.error.ResetNeeded("call reset() before step()")
+        a = np.asarray(tracks, dtype=np.float32).reshape(-1)
+        if a.shape != (2,) or not np.all(np.isfinite(a)):
+            raise ValueError(f"tracks must be two finite numbers, got {tracks!r}")
         a = np.clip(a, -1.0, 1.0)
-        target = self._action_to_pwm(a)  # the deadzone comes after the smoothing, in _smooth
+        return self._step_tracks(a, a)
+
+    def _step_tracks(self, tracks: np.ndarray, action: np.ndarray):
+        a = tracks
+        target = self._tracks_to_pwm(a)  # the deadzone comes after the smoothing, in _smooth
         left, right = self._smooth(target)
         was_tripped = self.safety is not None and self.safety.tripped
         if self.safety is not None:  # judges what the robot would get: zero while latched,
@@ -357,7 +396,7 @@ class RoboGym(gym.Env):
             if self.safety.tripped and not was_tripped and self.safety.config.recover:
                 info["safety_recovery"] = self._recover()
 
-        reward = float(self.reward_fn(obs, a, info)) if self.reward_fn else 0.0
+        reward = float(self.reward_fn(obs, action, info)) if self.reward_fn else 0.0
         terminated = bool(self.terminated_fn(obs, info)) if self.terminated_fn else False
         if self.render_mode == "human":
             self.render()
@@ -439,7 +478,7 @@ class RoboGym(gym.Env):
 
     # ---------------------------------------------------------------- internals
 
-    def _action_to_pwm(self, a: np.ndarray) -> tuple[int, int]:
+    def _tracks_to_pwm(self, a: np.ndarray) -> tuple[int, int]:
         mag = np.abs(a)
         pwm = np.where(mag > 0, self.min_pwm + mag * (self.max_pwm - self.min_pwm), 0.0)
         pwm = np.sign(a) * pwm

@@ -3,7 +3,7 @@
     from robotgym import RoboGym
     env = RoboGym()                      # PC on the robot's "ELEGOO-xxxx" WiFi
     obs, info = env.reset()
-    obs, reward, terminated, truncated, info = env.step([0.5, 0.5])
+    obs, reward, terminated, truncated, info = env.step([0.5, 0.0])        # [magnitude, theta]
 
 Importing the package also registers ``gymnasium.make("RoboGym-v0")``.
 """

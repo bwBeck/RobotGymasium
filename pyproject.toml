@@ -17,6 +17,7 @@ dependencies = [
 [project.optional-dependencies]
 serial = ["pyserial>=3.5"]      # RoboGym(serial_port=...) - USB tether instead of WiFi
 render = ["opencv-python>=4.5"] # render_mode="human"
+pvr = ["torch>=2.0", "torchvision>=0.15"]  # examples/feature_extractor_tester.py
 dev = ["pytest>=7"]
 
 [tool.setuptools]

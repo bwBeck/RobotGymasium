@@ -30,10 +30,11 @@ def run(env: RoboGym, steps: int) -> None:
     obs, info = env.reset()
     print(f"battery {info['battery_v']:.2f} V, distance {obs['distance'][0]:.2f} m, "
           f"image {obs['image'].shape if 'image' in obs else 'off'}")
-    print(" step  action(L,R)    dx[m]   dy[m]  dth[rad] turns(L,R)     dist[m]  dt[s] robot_dt  reward")
+    print(" step  action(m,th)    dx[m]   dy[m]  dth[rad] turns(L,R)     dist[m]  dt[s] robot_dt  reward")
     for t in range(steps):
-        action = env.action_space.sample() * 0.7
-        action[1] = action[0] * 0.7 + action[1] * 0.3  # bias towards driving, less spinning
+        action = env.action_space.sample()
+        action[0] *= 0.7  # [magnitude, theta]
+        action[1] *= 0.5  # bias towards driving, less spinning
         obs, reward, terminated, truncated, info = env.step(action)
         dx, dy, dth = obs["delta_pose"]
         tl, tr = obs["motor_turns"]

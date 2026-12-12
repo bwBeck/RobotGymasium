@@ -29,9 +29,9 @@ def pwm(left: int, right: int) -> np.ndarray:
 def spin(env: RoboGym, args, fake) -> None:
     env.action_duration = args.seconds
     env.reset()
-    env.step(pwm(-args.pwm, args.pwm))  # left track back, right forward = turn left
+    env.step_tracks(pwm(-args.pwm, args.pwm))  # left track back, right forward = turn left
     env.action_duration = 0.5
-    _, _, _, _, info = env.step(pwm(0, 0))  # stop and let it settle
+    _, _, _, _, info = env.step_tracks(pwm(0, 0))  # stop and let it settle
     turned = float(info["pose"][2])
     print(f"left spin at PWM {args.pwm} for {args.seconds} s: gyro says {math.degrees(turned):+.0f} deg")
     if turned > 0.2:
@@ -48,14 +48,14 @@ def deadband(env: RoboGym, args, fake) -> None:
     battery = info["battery_v"]
     moving = []  # (pwm, deg/s) once the robot is clearly turning
     for p in range(10, 256, 5):
-        obs, *_ = env.step(pwm(-p, p))  # spinning in place shows up on the gyro
+        obs, *_ = env.step_tracks(pwm(-p, p))  # spinning in place shows up on the gyro
         rate = abs(math.degrees(obs["delta_pose"][2] / max(float(obs["robot_dt"][0]), 1e-3)))
         print(f"PWM {p:3d}: {rate:6.1f} deg/s")
         if rate > 3.0:
             moving.append((p, rate))
         if rate > 40.0 and len(moving) >= 3:
             break
-    env.step(pwm(0, 0))
+    env.step_tracks(pwm(0, 0))
     if len(moving) < 2:
         print("never really started turning - is the battery switched on?")
         return
@@ -73,9 +73,9 @@ def straight(env: RoboGym, args, fake) -> None:
     start = (fake.robot.x, fake.robot.y) if fake else None
     if not fake:
         input("Mark where the robot is, then press Enter to drive forward... ")
-    env.step(pwm(args.pwm, args.pwm))
+    env.step_tracks(pwm(args.pwm, args.pwm))
     env.action_duration = 0.5
-    _, _, _, _, info = env.step(pwm(0, 0))
+    _, _, _, _, info = env.step_tracks(pwm(0, 0))
     estimated = math.hypot(info["pose"][0], info["pose"][1])
     if fake:
         measured = math.hypot(fake.robot.x - start[0], fake.robot.y - start[1])
@@ -102,10 +102,10 @@ def imu(env: RoboGym, args, fake) -> None:
         if rest is None:
             print("the robot's sketch has no accelerometer output yet - reflash arduino/RoboGym/RoboGym.ino")
             return
-        env.step(pwm(args.pwm, args.pwm))  # speeding up from standstill
+        env.step_tracks(pwm(args.pwm, args.pwm))  # speeding up from standstill
         change = np.array(env.last_state.accel) - rest  # chip axes, gravity cancelled
         env.action_duration = 0.6
-        env.step(pwm(0, 0))  # stop
+        env.step_tracks(pwm(0, 0))  # stop
         axis = int(np.argmax(np.abs(change[:2])))
         votes.append(("+" if change[axis] > 0 else "-") + "xy"[axis])
         print(f"run {trial + 1}: change in chip x/y/z = {np.round(change, 2)} m/s^2 -> forward is {votes[-1]}")
