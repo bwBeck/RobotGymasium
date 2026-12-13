@@ -22,15 +22,20 @@ map (patch tokens for the ViTs, the last conv map for the CNNs) plus one embeddi
   once and then kept, so a color means the same feature direction in every frame and
   things keep their color while the view changes. "Refit PCA" (P) fits it on the current
   frame again; "Refit every frame" shows each frame's own main components instead.
-* Similarity: click a spot on any image to take that patch's feature as the query. The
-  panel then shows the cosine similarity of every patch to it, over the camera frame. The
-  query stays fixed, so it shows where that thing is in the next frames. Before a click,
-  or after a right click, the panel shows the feature norm per patch.
+* Similarity: click a spot on any image to take that patch's feature as the query, or drag
+  a box over an object to take all the patches it covers. Shift+click toggles a patch and
+  Shift+drag adds a box, also in later frames, so one query can gather an object's patches
+  from several views and distances. The query is the mean of the selected patches' (unit)
+  features; the panel shows the cosine similarity of every patch to it, over the camera
+  frame. The query stays fixed, so it shows where that thing is in the next frames. Before
+  a click, or after a right click, the panel shows the feature norm per patch.
 * Embedding: the embedding vector as a grid of cells, z-scored per frame (blue below the
   mean, red above).
 * Plot: the cosine similarity of the embedding to the previous frame's (how stable the
   representation is from frame to frame) and to a reference frame (how far the view has
   drifted from it). The first frame is the reference until you press "Set reference" (R).
+  With a query, a third line is its best match in each frame: the highest patch
+  similarity to the query, i.e. how recognizable the object stays as you move the robot.
 
 Keys: R set reference, P refit PCA, C clear query, Space pause, Esc quits.
 """
@@ -74,6 +79,7 @@ MODELS = {
 }
 
 PLOT_SAMPLES = 300  # embedding similarity history shown in the plot
+QUERY_COLOR = "#2ca02c"  # the query's best-match line in the plot
 TIMING_SAMPLES = 100  # frames the processing-time average and p95 are taken over
 
 # Colormaps as anchor colors, interpolated linearly.
@@ -234,7 +240,8 @@ class Result:
     pca: np.ndarray  # (h, w, 3) uint8
     heat: np.ndarray  # (h, w) in 0..1
     heat_title: str
-    query: tuple[float, float] | None  # (u, v) of the query patch, 0..1 of the image
+    query_cells: tuple[tuple[int, int], ...]  # (row, col) of the selected patches
+    query_best: float | None  # highest patch similarity to the query in this frame
     embedding: np.ndarray  # (D,)
     sim_prev: float | None  # cosine similarity of the embedding to the previous frame's
     sim_ref: float  # ... and to the reference frame's
@@ -267,7 +274,7 @@ class FeatureWorker:
         self._want_model: str | None = model
         self._refit = False
         self._set_ref = False
-        self._query_req: tuple[float, float] | str | None = None
+        self._query_reqs: list[tuple[str, float, float, float, float] | str] = []
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="pvr-worker", daemon=True)
         self._reset_state()
@@ -277,13 +284,18 @@ class FeatureWorker:
         with self._lock:
             self._want_model = name
 
-    def set_query(self, u: float, v: float) -> None:
+    def select_patches(self, mode: str, u0: float, v0: float, u1: float, v1: float) -> None:
+        """Selects the patches under the box (u0, v0)-(u1, v1), in 0..1 of the image.
+
+        mode "set" replaces the selection, "add" adds to it, "toggle" adds the patches not
+        selected yet and removes the others (for a single click).
+        """
         with self._lock:
-            self._query_req = (u, v)
+            self._query_reqs.append((mode, u0, v0, u1, v1))
 
     def clear_query(self) -> None:
         with self._lock:
-            self._query_req = "clear"
+            self._query_reqs.append("clear")
 
     def refit_pca(self) -> None:
         with self._lock:
@@ -309,8 +321,8 @@ class FeatureWorker:
     # Worker thread.
     def _reset_state(self) -> None:
         self._pca: Pca | None = None
-        self._query_vec: np.ndarray | None = None
-        self._query_uv: tuple[float, float] | None = None
+        # Selected patch -> its unit feature, from the frame it was selected in.
+        self._query: dict[tuple[int, int], np.ndarray] = {}
         self._prev: np.ndarray | None = None
         self._sim_prev: float | None = None
         self._encoded: tuple[np.ndarray, np.ndarray, np.ndarray, Timing] | None = None
@@ -370,7 +382,7 @@ class FeatureWorker:
 
     def _has_request(self) -> bool:
         with self._lock:
-            return self._refit or self._set_ref or self._query_req is not None
+            return self._refit or self._set_ref or bool(self._query_reqs)
 
     def _analyse(self, frame: np.ndarray, emb: np.ndarray, fmap: np.ndarray, timing: Timing,
                  new_frame: bool) -> Result:
@@ -380,7 +392,7 @@ class FeatureWorker:
         with self._lock:
             refit, self._refit = self._refit, False
             set_ref, self._set_ref = self._set_ref, False
-            query_req, self._query_req = self._query_req, None
+            query_reqs, self._query_reqs = self._query_reqs, []
 
         if refit or self.refit_every or self._pca is None:
             self._pca = Pca.fit(feats)
@@ -388,15 +400,17 @@ class FeatureWorker:
 
         norms = np.linalg.norm(feats, axis=1)
         unit = feats / np.maximum(norms, 1e-8)[:, None]
-        if query_req == "clear":
-            self._query_vec, self._query_uv = None, None
-        elif query_req is not None:
-            u, v = query_req
-            iy, ix = min(int(v * h), h - 1), min(int(u * w), w - 1)
-            self._query_vec, self._query_uv = unit[iy * w + ix].copy(), (u, v)
-        if self._query_vec is not None:
-            heat = (unit @ self._query_vec).reshape(h, w)
-            heat_title = f"Cosine similarity to the query patch (min {heat.min():+.2f})"
+        for req in query_reqs:
+            self._apply_query_request(req, unit, h, w)
+        query_best = None
+        if self._query:
+            proto = np.mean(list(self._query.values()), axis=0)
+            proto /= max(float(np.linalg.norm(proto)), 1e-8)
+            heat = (unit @ proto).reshape(h, w)
+            query_best = float(heat.max())
+            n = len(self._query)
+            heat_title = (f"Similarity to the query, {n} patch{'es' if n > 1 else ''} "
+                          f"(best {query_best:+.2f}, min {heat.min():+.2f})")
             heat = np.clip(heat, 0.0, 1.0)
         else:
             n = norms.reshape(h, w)
@@ -410,10 +424,32 @@ class FeatureWorker:
         sim_prev = self._sim_prev
         if set_ref or self._ref is None:
             self._ref = e
-        return Result(frame=frame, pca=pca, heat=heat, heat_title=heat_title, query=self._query_uv,
+        return Result(frame=frame, pca=pca, heat=heat, heat_title=heat_title,
+                      query_cells=tuple(self._query), query_best=query_best,
                       embedding=emb, channels=c, sim_prev=sim_prev, sim_ref=float(e @ self._ref),
                       input_size=self.extractor.input_size(frame.shape), timing=timing,
                       pca_explained=self._pca.explained, epoch=self.epoch, stamp=time.monotonic())
+
+
+    def _apply_query_request(self, req: tuple[str, float, float, float, float] | str, unit: np.ndarray,
+                             h: int, w: int) -> None:
+        if req == "clear":
+            self._query.clear()
+            return
+        mode, u0, v0, u1, v1 = req
+        def cell(t: float, n: int) -> int:
+            return min(max(int(t * n), 0), n - 1)
+        rows = range(cell(min(v0, v1), h), cell(max(v0, v1), h) + 1)
+        cols = range(cell(min(u0, u1), w), cell(max(u0, u1), w) + 1)
+        cells = [(iy, ix) for iy in rows for ix in cols]
+        if mode == "set":
+            self._query.clear()
+        if mode == "toggle" and all(c in self._query for c in cells):
+            for c in cells:
+                del self._query[c]
+            return
+        for iy, ix in cells:
+            self._query[(iy, ix)] = unit[iy * w + ix].copy()
 
 
 # ------------------------------------------------------------------------ UI
@@ -431,9 +467,10 @@ class TesterApp:
         self._epoch = -1
         self._fps = 0.0
         self._last_frame_stamp = 0.0
-        self._history: deque[tuple[float | None, float]] = deque(maxlen=PLOT_SAMPLES)
+        self._history: deque[tuple[float | None, float, float | None]] = deque(maxlen=PLOT_SAMPLES)
         self._timings: deque[Timing] = deque(maxlen=TIMING_SAMPLES)
         self._photos: dict[str, tk.PhotoImage] = {}
+        self._drag: tuple[float, float, bool] | None = None  # press x, y and whether Shift was held
         self._closed = False
 
         root.title("RoboGym - frozen feature extractors")
@@ -471,7 +508,9 @@ class TesterApp:
             cv.grid(row=2, column=col, padx=(0, 6), pady=(2, 8))
             cv.create_image(0, 0, anchor="nw", tags="img")
             cv.create_text(self.pw // 2, self.ph // 2, fill="#bbbbbb", tags="msg", width=self.pw - 20)
-            cv.bind("<Button-1>", lambda e: worker.set_query(e.x / self.pw, e.y / self.ph))
+            cv.bind("<ButtonPress-1>", lambda e, c=cv: self._drag_start(c, e))
+            cv.bind("<B1-Motion>", lambda e, c=cv: self._drag_move(c, e))
+            cv.bind("<ButtonRelease-1>", lambda e, c=cv: self._drag_end(c, e))
             cv.bind("<Button-3>", lambda _e: worker.clear_query())
             self.canvases[key] = cv
 
@@ -493,8 +532,8 @@ class TesterApp:
         self.status_var = tk.StringVar()
         ttk.Label(outer, textvariable=self.status_var, justify="left").grid(row=6, column=0, columnspan=3,
                                                                            sticky="w", pady=(4, 0))
-        ttk.Label(outer, text="Click an image: query that patch.  Right click / C: clear.  R: set reference.  "
-                              "P: refit PCA.  Space: pause.  Esc: quit.", foreground="#666666").grid(
+        ttk.Label(outer, text="Click / drag a box: query those patches.  Shift: add more.  Right click / C: clear.  "
+                              "R: set reference.  P: refit PCA.  Space: pause.  Esc: quit.", foreground="#666666").grid(
             row=7, column=0, columnspan=3, sticky="w")
 
         root.bind("<Key-r>", lambda _e: worker.set_reference())
@@ -583,21 +622,46 @@ class TesterApp:
 
         if new_frame:
             self._timings.append(r.timing)
-            self._history.append((r.sim_prev, r.sim_ref))
+            self._history.append((r.sim_prev, r.sim_ref, r.query_best))
         elif self._history:
-            self._history[-1] = (r.sim_prev, r.sim_ref)  # e.g. a new reference
+            self._history[-1] = (r.sim_prev, r.sim_ref, r.query_best)  # e.g. a new reference or query
         self._draw_plot()
+
+    DRAG_MIN_PX = 4  # a shorter drag is a click
+
+    def _drag_start(self, cv: tk.Canvas, e: tk.Event) -> None:
+        self._drag = (e.x, e.y, bool(e.state & 0x1))
+
+    def _drag_move(self, cv: tk.Canvas, e: tk.Event) -> None:
+        if self._drag is None:
+            return
+        x0, y0, _ = self._drag
+        cv.delete("band")
+        cv.create_rectangle(x0, y0, e.x, e.y, outline="#ffffff", dash=(4, 3), width=1, tags="band")
+
+    def _drag_end(self, cv: tk.Canvas, e: tk.Event) -> None:
+        if self._drag is None:
+            return
+        x0, y0, shift = self._drag
+        self._drag = None
+        cv.delete("band")
+        clamp = lambda t: min(max(t, 0.0), 1.0)  # noqa: E731
+        u0, v0, u1, v1 = clamp(x0 / self.pw), clamp(y0 / self.ph), clamp(e.x / self.pw), clamp(e.y / self.ph)
+        if max(abs(e.x - x0), abs(e.y - y0)) < self.DRAG_MIN_PX:  # a click: one patch
+            self.worker.select_patches("toggle" if shift else "set", u0, v0, u0, v0)
+        else:
+            self.worker.select_patches("add" if shift else "set", u0, v0, u1, v1)
 
     def _draw_query(self, r: Result) -> None:
         h, w = r.heat.shape
         for cv in self.canvases.values():
             cv.delete("query")
-            if r.query is None:
-                continue
-            u, v = r.query
-            ix, iy = min(int(u * w), w - 1), min(int(v * h), h - 1)
-            x0, y0 = ix * self.pw / w, iy * self.ph / h
-            cv.create_rectangle(x0, y0, x0 + self.pw / w, y0 + self.ph / h, outline="#00ff66", width=2, tags="query")
+            for iy, ix in r.query_cells:
+                if iy >= h or ix >= w:
+                    continue
+                x0, y0 = ix * self.pw / w, iy * self.ph / h
+                cv.create_rectangle(x0, y0, x0 + self.pw / w, y0 + self.ph / h, outline="#00ff66", width=1,
+                                    tags="query")
 
     def _draw_plot(self) -> None:
         p, W, H = self.plot, self.plot_w, self.plot_h
@@ -618,16 +682,19 @@ class TesterApp:
         for v in (lo, (lo + 1.0) / 2, 1.0):
             p.create_line(left, y(v), right, y(v), fill="#dddddd")
             p.create_text(left - 4, y(v), text=f"{v:.2f}", anchor="e", fill="#666666", font=("TkDefaultFont", 8))
-        for idx, color in ((0, "#2f7ed8"), (1, "#e8743b")):
+        for idx, color in ((0, "#2f7ed8"), (1, "#e8743b"), (2, QUERY_COLOR)):
             pts = [(x(i), y(pair[idx])) for i, pair in enumerate(self._history) if pair[idx] is not None]
             if len(pts) >= 2:
                 p.create_line(*[c for pt in pts for c in pt], fill=color, width=2)
-        last_prev, last_ref = self._history[-1]
+        last_prev, last_ref, last_query = self._history[-1]
         prev_txt = f"{last_prev:.3f}" if last_prev is not None else "-"
         p.create_text(left + 6, H - 9, anchor="w", fill="#2f7ed8", font=("TkDefaultFont", 9),
                       text=f"previous frame {prev_txt}")
         p.create_text(left + 180, H - 9, anchor="w", fill="#e8743b", font=("TkDefaultFont", 9),
                       text=f"reference {last_ref:.3f}")
+        if last_query is not None:
+            p.create_text(left + 320, H - 9, anchor="w", fill=QUERY_COLOR, font=("TkDefaultFont", 9),
+                          text=f"query best match {last_query:.3f}")
 
     def _update_status(self) -> None:
         worker, ext, r = self.worker, self.worker.extractor, self._shown
