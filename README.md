@@ -127,8 +127,10 @@ agent spent thinking, and a lost packet can't silently drop motion.
 
 ### Safety layer
 
-`RoboGym(safety=SafetyConfig())` adds checks on the PC that stop the robot when its
-sensors disagree with what it was told to do:
+Every `RoboGym` has checks on the PC (`env.safety`) that stop the robot when its
+sensors disagree with what it was told to do. They always run with the config manual
+control uses, `SafetyConfig(recover=True)`; tune it after construction through
+`env.safety.config`:
 
 | trip | fires when |
 |---|---|
@@ -136,12 +138,12 @@ sensors disagree with what it was told to do:
 | `no_turn` | a track is above PWM 100, the tracks differ by more than 30, but the gyro's yaw rate stayed within ±1 deg/s |
 | `obstacle` | the ultrasonic range is under 0.15 m while driving forward. A forward command is also refused while the last reading is that close, but reversing and spinning stay allowed, so the robot can back away |
 
-A trip **latches**. The env stops the robot at once, then every step sends zero PWM until
+With `env.safety.config.recover = False`, a trip **latches**. The env stops the robot at once, then every step sends zero PWM until
 `env.safety.clear()`. `reset()` does not clear it. `info["safety_trip"]` holds the latched
 `SafetyTrip` (`.trigger`, `.message`), or `None` while armed. To end episodes on a trip, pass
 `terminated_fn=lambda obs, info: info["safety_trip"] is not None`.
 
-**Recovery.** `SafetyConfig(recover=True)` makes the env back out of a trip by itself, inside
+**Recovery** (the default). `recover=True` makes the env back out of a trip by itself, inside
 the step that tripped:
 
 1. Both tracks run at `recover_reverse_pwm` (175) for `recover_reverse_time` (0.5 s), against
@@ -258,9 +260,7 @@ keep it still for ~2 seconds after switching it on.
   *Recovery*): it drives back at 175 PWM for 0.5 s, turns by a random angle up to 90° either
   way, and stops.
   The levers centre, so it doesn't drive straight back in, and the panel turns **amber** for
-  a few seconds with the reason and the moves. `--no-recover` latches instead: the panel goes
-  **red**, and the robot stays stopped, whatever the levers say, until you press **Clear**.
-  Clearing never restarts the robot by itself. `--no-safety` drives without the layer.
+  a few seconds with the reason and the moves.
 * **A plot window** opens beside it (the *Plots* button reopens it). It shows, one point per
   env step:
   * the PWM sent to the left and right tracks over the last 20 s;
@@ -289,8 +289,7 @@ The env runs in a background thread and steps it as fast as the robot answers (~
 so the window never waits for the robot. If the window freezes, that thread sends
 zero speed. Options: `--fake`, `--max-speed 0.6`, `--min-pwm 40` (small lever movements
 drive instead of sitting in the motor deadband), `--action-duration`, `--pwm-deadzone 120`,
-`--smoothing 0.5` (0 turns either off), `--no-safety`, `--no-recover` (latch safety stops
-until Clear instead of backing out, see *Recovery*). It needs
+`--smoothing 0.5` (0 turns either off). It needs
 tkinter, which ships with Python. On Debian/Ubuntu: `sudo apt install python3-tk`.
 
 ## Frozen feature extractors

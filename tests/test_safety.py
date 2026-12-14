@@ -155,7 +155,8 @@ def robot_env(request):
     """An env with the safety layer on, against a fake robot built from ``SimRobot(**param)``."""
     robot_class, kwargs = getattr(request, "param", (SimRobot, {}))
     with FakeRobotServer(robot=robot_class(**kwargs)) as fake:
-        env = RoboGym(**fake.env_kwargs(), **FAST, camera="none", safety=SafetyConfig())
+        env = RoboGym(**fake.env_kwargs(), **FAST, camera="none")
+        env.safety.config.recover = False  # these tests check the latch
         try:
             yield env, fake.robot
         finally:
@@ -166,10 +167,10 @@ def _last_command(robot) -> str:
     return [s for s in robot.received if s.startswith("A,")][-1]
 
 
-def test_off_by_default(make_env):
+def test_on_by_default_with_the_manual_control_config(make_env):
     env = make_env(camera="none")
     _, info = env.reset()
-    assert env.safety is None and "safety_trip" not in info
+    assert env.safety.config == SafetyConfig(recover=True) and info["safety_trip"] is None
 
 
 @pytest.mark.parametrize("robot_env", [(SimRobot, {"start": (2.55, 1.5, 0.0)})], indirect=True)
@@ -236,8 +237,9 @@ def test_normal_driving_does_not_trip(robot_env):
 def test_safety_judges_the_pwm_the_robot_gets_not_the_action():
     # 0.05 m from the wall, facing it. Deadzone 120 and smoothing 0.5, as the env defaults.
     with FakeRobotServer(robot=SimRobot(start=(2.86, 1.5, 0.0))) as fake:
-        env = RoboGym(**{**fake.env_kwargs(), **FAST, "camera": "none", "safety": SafetyConfig(),
+        env = RoboGym(**{**fake.env_kwargs(), **FAST, "camera": "none",
                          "pwm_deadzone": 120, "action_smoothing": 0.5})
+        env.safety.config.recover = False
         try:
             env.reset()
             seen = []  # every PWM pair the safety layer was asked about
@@ -293,7 +295,9 @@ def test_recovery_settings_come_from_the_config():
 
 
 def _recovering_env(fake, **config):
-    return RoboGym(**fake.env_kwargs(), **FAST, camera="none", safety=SafetyConfig(recover=True, **config))
+    env = RoboGym(**fake.env_kwargs(), **FAST, camera="none")
+    env.safety.config = SafetyConfig(recover=True, **config)
+    return env
 
 
 def test_recovery_backs_away_turns_and_rearms():

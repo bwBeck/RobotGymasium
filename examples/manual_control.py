@@ -17,12 +17,11 @@ version of the levers (``--smoothing``), so a lever flicked to full speed ramps 
 few steps, and a smoothed PWM below 120 is sent as 0 (``--pwm-deadzone``). The side
 levers' labels show the PWM the robot actually got in the latest step.
 
-The env's safety layer is on (``--no-safety`` turns it off), with recovery. When it trips
+The env's safety layer is always on, with recovery. When it trips
 (a stall, a turn that doesn't happen, an obstacle ahead) the env backs out by itself: it
 drives at 175 PWM for 0.5 s against the way it was going, turns by a random angle between
 -90 and +90 degrees, stops and re-arms. The levers centre and the panel under them turns amber for a few seconds with
-the reason and the moves. With ``--no-recover`` a trip latches instead: the panel goes red
-and the robot stays stopped until you press its "Clear" button.
+the reason and the moves.
 
 The window shows the live camera feed, the image the agent receives in its observation,
 and the values of the latest observation. A second window (also opened by the "Plots"
@@ -1095,11 +1094,6 @@ def main() -> None:
     parser.add_argument("--smoothing", type=float, default=None,
                         help="action smoothing, 0 <= x < 1: weight of the previous PWM each step "
                              "(env default 0.5; 0 = off)")
-    parser.add_argument("--no-safety", action="store_true",
-                        help="drive without the env's safety layer (stall / no-turn / obstacle stop)")
-    parser.add_argument("--no-recover", action="store_true",
-                        help="latch safety stops until you press Clear, instead of backing out by "
-                             "itself (175 PWM back for 0.5 s, turn a random -90..+90 deg, re-arm)")
     parser.add_argument("--no-plots", action="store_true",
                         help="don't open the plot window at start (the Plots button still does)")
     parser.add_argument("--plot-seconds", type=float, default=20.0,
@@ -1113,7 +1107,7 @@ def main() -> None:
         parser.exit(1, f"cannot open a window: {exc}\n")
     max_speed = min(max(args.max_speed, 0.1), 1.0)
     env_kwargs = {"render_mode": "rgb_array", "action_duration": args.action_duration,
-                  "min_pwm": args.min_pwm, "safety": None if args.no_safety else SafetyConfig(recover=not args.no_recover)}
+                  "min_pwm": args.min_pwm}
     if args.pwm_deadzone is not None:
         env_kwargs["pwm_deadzone"] = args.pwm_deadzone
     if args.smoothing is not None:

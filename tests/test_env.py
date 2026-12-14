@@ -234,6 +234,7 @@ def test_action_mapping_with_min_pwm_and_clipping(make_env):
 
 def test_pwm_deadzone_stops_tracks_below_it(fake, make_env):
     env = make_env(camera="none", pwm_deadzone=120, action_duration=0.0)  # no smoothing
+    env.safety.check = lambda *_: None  # the fake robot doesn't move: no stall trips here
     env.reset()
     _, _, _, _, info = env.step_tracks([0.4, -0.4])  # +-102: both inside the deadzone
     assert info["pwm"] == (0, 0) and fake.robot.cmd == [0, 0]
@@ -245,6 +246,7 @@ def test_pwm_deadzone_stops_tracks_below_it(fake, make_env):
 
 def test_action_smoothing_ramps_the_pwm(fake, make_env):
     env = make_env(camera="none", action_smoothing=0.5, action_duration=0.0)
+    env.safety.check = lambda *_: None  # the fake robot doesn't move: no stall trips here
     env.reset()
     sent = []
     for action in [[1.0, 1.0]] * 3 + [[0.0, -1.0]] * 2:

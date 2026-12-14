@@ -1,6 +1,6 @@
 """Safety layer: stops the robot when its sensors disagree with what it was told to do.
 
-``RoboGym(safety=SafetyConfig())`` checks every step for three things:
+``RoboGym`` (always, as ``env.safety``) checks every step for three things:
 
 1. **stall**: ``x`` is how much the forward command (the mean of the two tracks' PWM)
    changed since the previous step. When ``|x| > stall_offset`` (b, 50), the forward

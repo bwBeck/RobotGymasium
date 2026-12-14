@@ -101,12 +101,15 @@ def root():
 
 
 @contextlib.contextmanager
-def _running_app(root, robot=None, **env_kwargs):
+def _running_app(root, robot=None, safety=None, **env_kwargs):
     """The app driving a fake robot (default ``SimRobot()``) until the block ends; then
     checks that closing the window stopped the robot and disconnected. Levers map straight
-    to PWM (``FAST``) unless ``env_kwargs`` say otherwise."""
+    to PWM (``FAST``) unless ``env_kwargs`` say otherwise. ``safety`` replaces the safety
+    layer's config (default: the env's, with recovery)."""
     with FakeRobotServer(robot=robot) as fake:
         env = RoboGym(**{**fake.env_kwargs(), **FAST, "render_mode": "rgb_array", **env_kwargs})
+        if safety is not None:  # the env's safety layer is always on; this swaps its config
+            env.safety.config = safety
         app = mc.ManualControlApp(root, env, max_speed=0.8, show_plots=False)  # see test_plot_window
         app.start()
         try:
@@ -159,7 +162,7 @@ def test_joystick_drives_the_robot_and_the_window_shows_the_images(root, app_and
     assert app._camera_photo.width() == 640  # 320x240 stream, shown 2x
     assert app._obs_photo.width() == 2 * app.env.image_shape[1]
     assert app.status.get() == "connected"
-    assert app.latch.title.cget("text") == "Safety layer off" and not app.latch.latched
+    assert "Safety armed" in app.latch.title.cget("text") and not app.latch.latched
 
     start, frames = robot.x, app.camera_frames
     app.joystick.set(0.0, 1.0)  # joystick fully forward
@@ -240,8 +243,8 @@ def test_plot_window(root, app_and_robot):
                 and f"{rows} steps" in plots.info.get())
 
     assert _pump(root, until=plots_match_history)
-    assert not plots.change_scatters[0].find_withtag("zone")  # no safety layer: no trip zones
-    assert not plots.turn_scatter.find_withtag("zone")
+    assert plots.change_scatters[0].find_withtag("zone")  # the safety layer's trip zones
+    assert plots.turn_scatter.find_withtag("zone")
 
     app.clear_history()  # the Clear button
     _pump(root, seconds=0.2)

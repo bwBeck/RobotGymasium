@@ -128,14 +128,15 @@ class RoboGym(gym.Env):
     in an observation cover everything since the previous one, including the time the
     agent spent thinking.
 
-    ``safety=SafetyConfig()`` adds the PC-side safety layer (``env.safety``, see
-    :mod:`robotgym.safety`): it stops the robot when it stalls, fails to turn or nears an
-    obstacle, and holds it stopped until ``env.safety.clear()``. ``info["safety_trip"]``
-    is then the latched :class:`~robotgym.safety.SafetyTrip`, or None while armed. With
-    ``SafetyConfig(recover=True)`` the env instead backs out of a trip within that step
+    The PC-side safety layer (``env.safety``, see :mod:`robotgym.safety`) is always on,
+    with ``SafetyConfig(recover=True)`` as in ``examples/manual_control.py``: when the robot
+    stalls, fails to turn or nears an obstacle, ``info["safety_trip"]`` is the
+    :class:`~robotgym.safety.SafetyTrip` (None while armed) and the env backs out of it within that step
     (175 PWM against the last driving direction for 0.5 s, then a turn by a random angle in
     +-90 deg) and re-arms; ``info["safety_recovery"]`` is then a dict: ``reverse`` =
     ``((left, right), seconds)``, ``turn_target`` and ``turned`` [deg, counter-clockwise +].
+    Set ``env.safety.config.recover = False`` to latch trips instead, holding the robot
+    stopped until ``env.safety.clear()``.
     """
 
     metadata = {"render_modes": ["rgb_array", "human"], "render_fps": 5}
@@ -163,7 +164,6 @@ class RoboGym(gym.Env):
         reset_settle_time: float = 0.5,
         calibrate_gyro_on_reset: bool = True,
         calibration: RobotCalibration | None = None,
-        safety: SafetyConfig | None = None,
         reward_fn: Callable[[dict, np.ndarray, dict], float] | None = None,
         terminated_fn: Callable[[dict, dict], bool] | None = None,
         render_mode: str | None = None,
@@ -202,10 +202,6 @@ class RoboGym(gym.Env):
             calibrate_gyro_on_reset: re-measure the gyro bias on every reset (~0.5 s,
                 the robot must be still).
             calibration: motor model constants, see :class:`RobotCalibration`.
-            safety: thresholds of the safety layer, see :class:`~robotgym.safety.SafetyConfig`;
-                None (default) = no safety layer. A trip latches until ``env.safety.clear()``;
-                end episodes on it with
-                ``terminated_fn=lambda obs, info: info["safety_trip"] is not None``.
             reward_fn: ``f(obs, action, info) -> float``; default 0.0.
             terminated_fn: ``f(obs, info) -> bool``; default never.
             render_mode: ``"rgb_array"`` (full-size camera frame) or ``"human"``
@@ -248,7 +244,9 @@ class RoboGym(gym.Env):
         self.reset_settle_time = float(reset_settle_time)
         self.calibrate_gyro_on_reset = calibrate_gyro_on_reset
         self.calibration = calibration if calibration is not None else RobotCalibration()
-        self.safety: SafetyLayer | None = SafetyLayer(safety) if safety is not None else None
+        # Always on, with the config examples/manual_control.py drives with: recovery on.
+        # Tune it after construction through ``env.safety.config``.
+        self.safety: SafetyLayer = SafetyLayer(SafetyConfig(recover=True))
         self.reward_fn = reward_fn
         self.terminated_fn = terminated_fn
         self.render_mode = render_mode
