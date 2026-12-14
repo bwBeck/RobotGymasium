@@ -2,6 +2,7 @@
 
     python examples/manual_control.py           # the real robot (PC on its "ELEGOO-xxxx" WiFi)
     python examples/manual_control.py --fake    # simulated robot, no hardware
+    python examples/manual_control.py --policy  # drive with the RL policy's action instead
 
 Three levers set the same two track speeds:
   * the joystick: up/down = forward/reverse, left/right = turn (both tracks at once);
@@ -31,6 +32,13 @@ previous step (ΔPWM), and the gyro's yaw rate against the left - right PWM diff
 (and their changes), one dot per env step. The env runs in a background thread that steps
 as fast as the robot answers (~5 Hz) with whatever the levers say, so the window never
 waits for the robot.
+
+``--policy`` drives the way an RL policy does: the joystick only covers its top half,
+and its knob is sent through ``env.step`` as the policy's [magnitude, theta] action. The
+magnitude is the knob's distance from the centre (scaled by the max speed) and theta its
+angle: straight up = 0, fully left = +1 (hardest left turn), fully right = -1. The robot
+can't reverse or spin on the spot, just as a policy can't. The side levers only show the
+track speeds the env makes of that action.
 
 Needs tkinter, which comes with Python (Debian/Ubuntu: sudo apt install python3-tk).
 """
@@ -78,6 +86,18 @@ def arcade_mix(x: float, y: float) -> tuple[float, float]:
     return left / scale, right / scale
 
 
+def joystick_to_action(x: float, y: float) -> tuple[float, float]:
+    """Knob position in the top half (x = right, y = forward >= 0) -> the env's
+    [magnitude, theta] action: magnitude = distance from the centre (0..1), theta = the
+    angle from straight ahead, scaled so fully left = +1 and fully right = -1 (theta > 0
+    turns left, see RoboGym.action_to_tracks)."""
+    y = max(y, 0.0)
+    magnitude = min(math.hypot(x, y), 1.0)
+    if magnitude == 0.0:
+        return 0.0, 0.0
+    return magnitude, -math.atan2(x, y) / (math.pi / 2) + 0.0  # + 0.0: no -0.0 straight ahead
+
+
 def to_photo(master: tk.Misc, rgb: np.ndarray) -> tk.PhotoImage:
     """uint8 RGB array -> Tk image, through an in-memory PPM (no PIL.ImageTk needed)."""
     height, width = rgb.shape[:2]
@@ -95,7 +115,7 @@ class StepResult:
     stamp: float = field(default_factory=time.monotonic)  # when the step finished
 
 
-def format_readout(r: StepResult) -> str:
+def format_readout(r: StepResult, policy: bool = False) -> str:
     o, i = r.obs, r.info
     dx, dy, dth = (float(v) for v in o["delta_pose"])
     turns_l, turns_r = (float(v) for v in o["motor_turns"])
@@ -123,7 +143,9 @@ def format_readout(r: StepResult) -> str:
         f"dt         {float(o['dt'][0]):.3f} s   robot_dt {float(o['robot_dt'][0]):.3f} s"
         f"   latency {i.get('latency', 0.0):.3f} s",
         f"pose       x {x:+.3f} m   y {y:+.3f} m   theta {th:+.3f} rad   (since reset)",
-        f"action     left {r.action[0]:+.2f}   right {r.action[1]:+.2f}   {r.rate:.1f} steps/s",
+        (f"action     magnitude {r.action[0]:.2f}   theta {r.action[1]:+.2f}   {r.rate:.1f} steps/s"
+         if policy else
+         f"action     left {r.action[0]:+.2f}   right {r.action[1]:+.2f}   {r.rate:.1f} steps/s"),
         f"PWM        sent {pwm_l:+d} / {pwm_r:+d}   target {target_l:+d} / {target_r:+d}"
         "   (sent = smoothed target)",
         "flags      " + (", ".join(flags) if flags else "-"),
@@ -133,8 +155,9 @@ def format_readout(r: StepResult) -> str:
 class Shared:
     """What the window and the env thread exchange. Every access holds the lock."""
 
-    def __init__(self, max_speed: float):
+    def __init__(self, max_speed: float, policy: bool = False):
         self._lock = threading.Lock()
+        self.policy = policy  # True: the command is a [magnitude, theta] action for env.step
         self._command = (0.0, 0.0)  # [left, right] from the levers, -1..1, before max speed
         self._max_speed = max_speed
         self._ui_alive = time.monotonic()
@@ -162,11 +185,15 @@ class Shared:
             self._ui_alive = time.monotonic()
 
     def action(self) -> np.ndarray:
-        """The levers as an env action; zero if the window has stopped refreshing."""
+        """The levers as an env action (track speeds, or [magnitude, theta] with ``policy``);
+        zero if the window has stopped refreshing. The max speed scales the speeds, or only
+        the magnitude."""
         with self._lock:
             command, speed, alive = self._command, self._max_speed, self._ui_alive
         if time.monotonic() - alive > UI_STALE_S:
             return np.zeros(2, dtype=np.float32)
+        if self.policy:
+            return np.array([command[0] * speed, command[1]], dtype=np.float32)
         return np.array(command, dtype=np.float32) * speed
 
     def request_reset(self) -> None:
@@ -281,7 +308,8 @@ class EnvRunner(threading.Thread):
                 continue
             self._clear_safety_if_requested()
             action = self.shared.action()
-            obs, _, terminated, truncated, info = self.env.step_tracks(action)
+            step = self.env.step if self.shared.policy else self.env.step_tracks
+            obs, _, terminated, truncated, info = step(action)
             now = time.monotonic()
             step_rate = 1.0 / max(now - last, 1e-6)
             rate = step_rate if rate == 0.0 else 0.8 * rate + 0.2 * step_rate
@@ -313,8 +341,10 @@ class Joystick(tk.Canvas):
     """Joystick-style lever: ``on_move(x, y)`` (x = right, y = forward, each -1..1) while
     dragged, ``on_release()`` when let go. The app decides what a release does."""
 
-    def __init__(self, master: tk.Misc, size: int, on_move, on_release, bg: str | None = None):
+    def __init__(self, master: tk.Misc, size: int, on_move, on_release, bg: str | None = None,
+                 top_half: bool = False):
         super().__init__(master, width=size, height=size, highlightthickness=0, bg=bg)
+        self.top_half = top_half  # the knob stays at y >= 0: forward only, as a policy drives
         self.on_move = on_move
         self.on_release = on_release
         self.position = (0.0, 0.0)  # where the knob is drawn
@@ -322,11 +352,24 @@ class Joystick(tk.Canvas):
         self.c = size / 2
         self.r = size / 2 - self.k - 19  # travel of the knob's centre; keeps clear of the labels
         c, r = self.c, self.r
-        self.create_oval(c - r, c - r, c + r, c + r, fill="#eef1f5", outline="#9aa5b1", width=2)
-        self.create_line(c - r, c, c + r, c, fill="#c8d0d8")
-        self.create_line(c, c - r, c, c + r, fill="#c8d0d8")
-        for text, x, y in (("FWD", c, 9), ("REV", c, size - 9), ("L", 9, c), ("R", size - 9, c)):
-            self.create_text(x, y, text=text, fill="#5f6b7a", font=("TkDefaultFont", 9, "bold"))
+        if top_half:
+            self.create_arc(c - r, c - r, c + r, c + r, start=0, extent=180, style="pieslice",
+                            fill="#eef1f5", outline="#9aa5b1", width=2)
+            for deg in (-60, -30, 30, 60):  # rays every 30 degrees of steering angle
+                a = math.radians(deg)
+                self.create_line(c, c, c + r * math.sin(a), c - r * math.cos(a), fill="#dde3ea")
+            self.create_line(c, c, c, c - r, fill="#c8d0d8")
+            labels = (("FWD", c, 9), ("L", 9, c), ("R", size - 9, c),
+                      ("magnitude = distance,  theta = angle", c, c + 22))
+        else:
+            self.create_oval(c - r, c - r, c + r, c + r, fill="#eef1f5", outline="#9aa5b1", width=2)
+            self.create_line(c - r, c, c + r, c, fill="#c8d0d8")
+            self.create_line(c, c - r, c, c + r, fill="#c8d0d8")
+            labels = (("FWD", c, 9), ("REV", c, size - 9), ("L", 9, c), ("R", size - 9, c))
+        for text, x, y in labels:
+            bold = text in ("FWD", "REV", "L", "R")
+            self.create_text(x, y, text=text, fill="#5f6b7a",
+                             font=("TkDefaultFont", 9, "bold") if bold else ("TkDefaultFont", 8))
         self.stem = self.create_line(c, c, c, c, fill="#7b8794", width=7, capstyle="round")
         self.knob = self.create_oval(0, 0, 0, 0, fill=LEVER_IDLE, outline="#1d4f9e", width=2)
         self.show(0.0, 0.0)
@@ -358,6 +401,8 @@ class Joystick(tk.Canvas):
 
     def _drag(self, event) -> None:
         dx, dy = event.x - self.c, event.y - self.c
+        if self.top_half:
+            dy = min(dy, 0.0)  # screen y grows downwards: the bottom half pins to the centre line
         dist = math.hypot(dx, dy)
         if dist > self.r:
             dx, dy = dx * self.r / dist, dy * self.r / dist
@@ -752,10 +797,11 @@ class ManualControlApp:
     """The window. Only this (main) thread touches Tk; the env lives in an EnvRunner."""
 
     def __init__(self, root: tk.Tk, env: RoboGym, max_speed: float = 0.6, show_plots: bool = True,
-                 plot_seconds: float = 20.0):
+                 plot_seconds: float = 20.0, policy: bool = False):
         self.root = root
         self.env = env
-        self.shared = Shared(max_speed)
+        self.policy = policy  # the joystick sends the RL policy's [magnitude, theta] action
+        self.shared = Shared(max_speed, policy=policy)
         self.runner = EnvRunner(env, self.shared)
         self.closing = False
         self.steps_shown = 0
@@ -766,6 +812,7 @@ class ManualControlApp:
         self._camera_photo: tk.PhotoImage | None = None
         self._obs_photo: tk.PhotoImage | None = None
         self._command = (0.0, 0.0)  # [left, right], -1..1: what all three levers show
+        self._action = (0.0, 0.0)  # with policy: the [magnitude, theta] the joystick sets
         self._received = (0, 0)  # [left, right] PWM the robot got in the latest step
         self._max_speed = max_speed
         self._tick_error: str | None = None
@@ -824,7 +871,10 @@ class ManualControlApp:
 
     def stop_robot(self) -> None:
         self.joystick.show(0.0, 0.0)
-        self._set_command(0.0, 0.0)
+        if self.policy:
+            self._set_action(0.0, 0.0)
+        else:
+            self._set_command(0.0, 0.0)
 
     def clear_safety(self) -> None:
         """The latch's "Clear" button: the env thread releases the latch before its next step."""
@@ -851,7 +901,7 @@ class ManualControlApp:
 
     def _build(self, max_speed: float) -> None:
         root = self.root
-        root.title("RoboGym manual control")
+        root.title("RoboGym manual control" + (" - policy action" if self.policy else ""))
         root.resizable(False, False)
         style = ttk.Style(root)
         if root.tk.call("tk", "windowingsystem") == "x11":
@@ -890,7 +940,7 @@ class ManualControlApp:
 
         self.hold = tk.BooleanVar(value=False)
         self.joystick = Joystick(right, size=240, on_move=self._on_joystick,
-                                 on_release=self._on_joystick_release, bg=bg)
+                                 on_release=self._on_joystick_release, bg=bg, top_half=self.policy)
         self.joystick.grid(row=2, column=0)
         tracks = ttk.Frame(right)
         tracks.grid(row=2, column=1, padx=(4, 0))
@@ -931,8 +981,11 @@ class ManualControlApp:
         ttk.Button(buttons, text="Reset odometry", command=self.reset_odometry, takefocus=False).pack(
             side="left")
         ttk.Label(right, foreground="#5f6b7a", justify="left",
-                  text="Joystick: drive and turn.  Side levers: one track each.\n"
-                       "Let go to stop.  Space = stop,  Esc = quit.").grid(
+                  text=("Joystick: the policy's action, [magnitude, theta].\n"
+                        "Side levers: the track speeds it makes (display only).\n"
+                        if self.policy else
+                        "Joystick: drive and turn.  Side levers: one track each.\n")
+                       + "Let go to stop.  Space = stop,  Esc = quit.").grid(
             row=6, column=0, columnspan=2, sticky="w", pady=(10, 0))
 
         self.status = tk.StringVar(value="starting...")
@@ -949,13 +1002,18 @@ class ManualControlApp:
     # ------------------------------------------------------------------ levers
 
     def _on_joystick(self, x: float, y: float) -> None:
-        self._set_command(*arcade_mix(x, y))
+        if self.policy:
+            self._set_action(*joystick_to_action(x, y))
+        else:
+            self._set_command(*arcade_mix(x, y))
 
     def _on_joystick_release(self) -> None:
         if not self.hold.get():
             self.stop_robot()
 
     def _on_track(self, index: int, value: float) -> None:
+        if self.policy:
+            return  # a policy can't set the tracks directly: the levers only show them
         command = list(self._command)
         command[index] = value
         left, right = command
@@ -965,6 +1023,13 @@ class ManualControlApp:
     def _on_track_release(self, index: int) -> None:
         if not self.hold.get():
             self._on_track(index, 0.0)  # only this lever's track stops
+
+    def _set_action(self, magnitude: float, theta: float) -> None:
+        """Policy mode: sends [magnitude, theta]; the side levers show its track speeds."""
+        self._action = (magnitude, theta)
+        self.shared.set_command(magnitude, theta)
+        self._command = tuple(float(v) for v in self.env.action_to_tracks([magnitude, theta]))
+        self._draw_track_levers()
 
     def _set_command(self, left: float, right: float) -> None:
         self._command = (left, right)
@@ -1071,7 +1136,7 @@ class ManualControlApp:
             zoomed = np.repeat(np.repeat(image, OBS_ZOOM, axis=0), OBS_ZOOM, axis=1)
             self._obs_photo = to_photo(self.root, zoomed)
             self.obs_canvas.itemconfigure(self._obs_item, image=self._obs_photo)
-        self.readout.set(format_readout(result))
+        self.readout.set(format_readout(result, policy=self.policy))
         info = result.info
         # A trip's step drove, but the env stopped the robot right after: it's getting 0 now.
         tripped = info.get("safety_trip") is not None
@@ -1094,6 +1159,9 @@ def main() -> None:
     parser.add_argument("--smoothing", type=float, default=None,
                         help="action smoothing, 0 <= x < 1: weight of the previous PWM each step "
                              "(env default 0.5; 0 = off)")
+    parser.add_argument("--policy", action="store_true",
+                        help="drive with the RL policy's action: a top-half joystick sends "
+                             "[magnitude, theta] through env.step (forward only, no spinning)")
     parser.add_argument("--no-plots", action="store_true",
                         help="don't open the plot window at start (the Plots button still does)")
     parser.add_argument("--plot-seconds", type=float, default=20.0,
@@ -1113,7 +1181,7 @@ def main() -> None:
     if args.smoothing is not None:
         env_kwargs["action_smoothing"] = args.smoothing
     app_kwargs = {"max_speed": max_speed, "show_plots": not args.no_plots,
-                  "plot_seconds": max(args.plot_seconds, 1.0)}
+                  "plot_seconds": max(args.plot_seconds, 1.0), "policy": args.policy}
     with contextlib.ExitStack() as stack:
         if args.fake:
             fake = stack.enter_context(FakeRobotServer())

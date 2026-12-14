@@ -289,8 +289,15 @@ The env runs in a background thread and steps it as fast as the robot answers (~
 so the window never waits for the robot. If the window freezes, that thread sends
 zero speed. Options: `--fake`, `--max-speed 0.6`, `--min-pwm 40` (small lever movements
 drive instead of sitting in the motor deadband), `--action-duration`, `--pwm-deadzone 120`,
-`--smoothing 0.5` (0 turns either off). It needs
+`--smoothing 0.5` (0 turns either off), `--policy` (see below). It needs
 tkinter, which ships with Python. On Debian/Ubuntu: `sudo apt install python3-tk`.
+
+**`--policy`: drive like the RL policy.** The joystick only covers its top half, and the
+knob goes through `env.step` as the policy's `[magnitude, theta]` action, exactly what an
+agent sends. Magnitude is the knob's distance from the centre (scaled by *Max speed*). Theta
+is its angle: straight up = 0, fully left = +1 (hardest left), fully right = −1. So you
+can't reverse or spin on the spot, just as a policy can't. The side levers only show the
+track speeds the env makes of the action, and the readout shows `magnitude` and `theta`.
 
 ## Frozen feature extractors
 

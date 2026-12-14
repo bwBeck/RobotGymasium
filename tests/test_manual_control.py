@@ -7,9 +7,11 @@ can't open a display at all (e.g. headless CI).
 import contextlib
 import gc
 import importlib.util
+import math
 import re
 import sys
 import time
+import types
 from pathlib import Path
 
 import numpy as np
@@ -64,6 +66,17 @@ def test_every_track_command_is_reachable_with_the_lever():
             assert mc.arcade_mix(x, y) == pytest.approx((left, right))
 
 
+def test_joystick_to_action_maps_the_knob_to_magnitude_and_theta():
+    assert mc.joystick_to_action(0.0, 0.0) == (0.0, 0.0)
+    assert mc.joystick_to_action(0.0, 1.0) == pytest.approx((1.0, 0.0))  # straight ahead
+    assert mc.joystick_to_action(0.0, 0.5) == pytest.approx((0.5, 0.0))  # half speed
+    assert mc.joystick_to_action(-1.0, 0.0) == pytest.approx((1.0, 1.0))  # fully left: hardest left
+    assert mc.joystick_to_action(1.0, 0.0) == pytest.approx((1.0, -1.0))  # fully right
+    s = math.sqrt(0.5)
+    assert mc.joystick_to_action(-s, s) == pytest.approx((1.0, 0.5))  # 45 deg left: half way
+    assert mc.joystick_to_action(0.3, -0.4) == pytest.approx((0.3, -1.0))  # below the middle: clamped
+
+
 def _pump(root, seconds=None, until=None, timeout=10.0):
     deadline = time.monotonic() + (seconds if seconds is not None else timeout)
     while time.monotonic() < deadline:
@@ -101,7 +114,7 @@ def root():
 
 
 @contextlib.contextmanager
-def _running_app(root, robot=None, safety=None, **env_kwargs):
+def _running_app(root, robot=None, safety=None, policy=False, **env_kwargs):
     """The app driving a fake robot (default ``SimRobot()``) until the block ends; then
     checks that closing the window stopped the robot and disconnected. Levers map straight
     to PWM (``FAST``) unless ``env_kwargs`` say otherwise. ``safety`` replaces the safety
@@ -110,7 +123,7 @@ def _running_app(root, robot=None, safety=None, **env_kwargs):
         env = RoboGym(**{**fake.env_kwargs(), **FAST, "render_mode": "rgb_array", **env_kwargs})
         if safety is not None:  # the env's safety layer is always on; this swaps its config
             env.safety.config = safety
-        app = mc.ManualControlApp(root, env, max_speed=0.8, show_plots=False)  # see test_plot_window
+        app = mc.ManualControlApp(root, env, max_speed=0.8, show_plots=False, policy=policy)  # see test_plot_window
         app.start()
         try:
             # A parked fake robot renders identical frames, which the window doesn't
@@ -264,7 +277,7 @@ def test_plot_window(root, app_and_robot):
 def test_a_failing_refresh_is_reported_and_the_window_keeps_running(root, app_and_robot, monkeypatch):
     app, robot = app_and_robot
 
-    def broken_readout(result):  # e.g. an outdated robotgym install without 'accel'
+    def broken_readout(result, **_):  # e.g. an outdated robotgym install without 'accel'
         raise KeyError("accel")
 
     monkeypatch.setattr(mc, "format_readout", broken_readout)
@@ -446,3 +459,29 @@ def test_safety_recovery_backs_out_centres_the_levers_and_rearms(root):
         app.joystick.set(0.0, -1.0)  # drives again without pressing Clear
         assert _pump(root, until=lambda: robot.cmd == [-204, -204])
         app.stop_robot()
+
+
+def test_policy_mode_sends_the_policys_action(root):
+    with _running_app(root, robot=SimRobot(start=(0.5, 1.5, 0.0)), policy=True) as (app, robot):  # room ahead
+        sent = []
+        step = app.env.step
+        app.env.step = lambda action: sent.append(tuple(float(v) for v in action)) or step(action)
+        app.joystick.set(0.0, 1.0)  # straight up: magnitude 1 (x max speed 0.8), theta 0
+        assert _lever_value(app.left_lever) == _lever_value(app.right_lever) == pytest.approx(1.0)
+        assert _pump(root, until=lambda: robot.cmd == [204, 204])
+        assert sent[-1] == pytest.approx((0.8, 0.0))
+        assert _pump(root, until=lambda: "magnitude 0.80   theta +0.00" in app.readout.get())
+
+        app.joystick.set(-1.0, 0.0)  # fully left: theta +1, the left track runs backwards
+        assert _pump(root, until=lambda: robot.cmd[0] < 0 < robot.cmd[1] == 204)
+        assert sent[-1] == pytest.approx((0.8, 1.0))
+
+        app.left_lever.set(1.0)  # the side levers only show the tracks: no effect
+        _pump(root, seconds=0.3)
+        assert robot.cmd[0] < 0 and sent[-1] == pytest.approx((0.8, 1.0))
+
+        knob = types.SimpleNamespace(x=app.joystick.c, y=app.joystick.c + 50)  # below the centre
+        app.joystick._press(knob)
+        assert app.joystick.position == (0.0, 0.0)  # no reversing: pinned to the centre line
+        app.joystick.release()
+        assert _pump(root, until=lambda: robot.cmd == [0, 0])
