@@ -76,6 +76,8 @@ def imu_rotation(calibration: RobotCalibration) -> np.ndarray:
     return np.array([forward, np.cross(up, forward), up])
 
 
+MAX_THETA = math.pi / 2  # the action's steering range: theta in -pi/2..pi/2 [rad]
+
 class RoboGym(gym.Env):
     """Gymnasium environment for the ELEGOO Conqueror robot tank.
 
@@ -97,15 +99,16 @@ class RoboGym(gym.Env):
                             reset (so ~0 when still; raw value in info)
     ===========  =========  ====================================================
 
-    Action: ``Box([0, -1], [1, 1])`` = [magnitude, theta]. ``magnitude`` (0..1) sets the
-    speed, ``theta`` (-1..1) the steering; :meth:`action_to_tracks` turns them into the
+    Action: ``Box([0, -pi/2], [1, pi/2])`` = [magnitude, theta]. ``magnitude`` (0..1) sets
+    the speed, ``theta`` (-pi/2..pi/2 rad) the steering; :meth:`action_to_tracks` turns them into the
     [left, right] track speeds::
 
         theta >= 0:  left = m - 2 m sin(theta),  right = m    (turns left)
         theta <  0:  left = m,  right = m - 2 m sin(|theta|)  (turns right)
 
-    so theta = 0 drives straight ahead and +-1 drives the inner track backwards at
-    ``1 - 2 sin(1)`` = -0.68 of the outer one. The action can't reverse; use
+    so theta = 0 drives straight ahead, theta = +-pi/6 stops the inner track (pivot on it)
+    and +-pi/2 runs it backwards as fast as the outer one (spin on the spot). The action
+    can't reverse; use
     :meth:`step_tracks` to send raw [left, right] speeds (calibration, manual control).
     Each step turns the track speeds into the PWM the robot gets, per track:
 
@@ -265,7 +268,8 @@ class RoboGym(gym.Env):
         obs_spaces["accel"] = spaces.Box(-np.inf, np.inf, (3,), np.float32)
         imu_rotation(self.calibration)  # reject a bad imu_forward now, not mid-episode
         self.observation_space = spaces.Dict(obs_spaces)
-        self.action_space = spaces.Box(np.array([0.0, -1.0], np.float32), np.array([1.0, 1.0], np.float32))
+        self.action_space = spaces.Box(np.array([0.0, -MAX_THETA], np.float32),
+                                       np.array([1.0, MAX_THETA], np.float32))
 
         self._link: RobotLink | None = None
         self._camera: StreamCamera | SnapshotCamera | None = None
@@ -336,7 +340,7 @@ class RoboGym(gym.Env):
         if a.shape != (2,) or not np.all(np.isfinite(a)):
             raise ValueError(f"action must be two finite numbers, got {action!r}")
         m = float(np.clip(a[0], 0.0, 1.0))
-        theta = float(np.clip(a[1], -1.0, 1.0))
+        theta = float(np.clip(a[1], -MAX_THETA, MAX_THETA))
         inner = m - 2.0 * m * math.sin(abs(theta))
         left, right = (inner, m) if theta > 0 else (m, inner)
         return np.array([left, right], dtype=np.float32)

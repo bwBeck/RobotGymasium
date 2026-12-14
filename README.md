@@ -8,7 +8,7 @@ from robotgym import RoboGym
 
 env = RoboGym()                       # PC joined to the robot's "ELEGOO-xxxxxxxx" WiFi
 obs, info = env.reset()
-obs, reward, terminated, truncated, info = env.step([0.5, 0.0])   # [magnitude 0..1, theta -1..1]
+obs, reward, terminated, truncated, info = env.step([0.5, 0.0])   # [magnitude 0..1, theta -pi/2..pi/2]
 env.close()
 ```
 
@@ -22,7 +22,7 @@ It has two halves:
 
 ### Action
 
-`[magnitude, theta]`: `magnitude` in 0..1 sets the speed, `theta` in -1..1 the steering.
+`[magnitude, theta]`: `magnitude` in 0..1 sets the speed, `theta` in −π/2..π/2 (rad) the steering.
 `RoboGym.action_to_tracks` turns it into the `[left, right]` track speeds:
 
 | theta | left | right |
@@ -30,8 +30,8 @@ It has two halves:
 | > 0 (turn left) | m − 2·m·sin(theta) | m |
 | ≤ 0 (turn right) | m | m − 2·m·sin(\|theta\|) |
 
-`theta = ±1` runs the inner track backwards at 1 − 2·sin(1) ≈ −0.68 of the outer one. The
-action can't reverse; `env.step_tracks([left, right])` sends raw track speeds (−1..1) for
+`theta = ±π/6` stops the inner track (pivots on it), and `theta = ±π/2` runs it backwards
+as fast as the outer one (spins on the spot). The action can't reverse; `env.step_tracks([left, right])` sends raw track speeds (−1..1) for
 calibration and manual control.
 
 ## How the pieces talk
@@ -295,8 +295,8 @@ tkinter, which ships with Python. On Debian/Ubuntu: `sudo apt install python3-tk
 **`--policy`: drive like the RL policy.** The joystick only covers its top half, and the
 knob goes through `env.step` as the policy's `[magnitude, theta]` action, exactly what an
 agent sends. Magnitude is the knob's distance from the centre (scaled by *Max speed*). Theta
-is its angle: straight up = 0, fully left = +1 (hardest left), fully right = −1. So you
-can't reverse or spin on the spot, just as a policy can't. The side levers only show the
+is its angle in radians: straight up = 0, fully left = +π/2 (spin left on the spot), fully
+right = −π/2. So you can't reverse, just as a policy can't. The side levers only show the
 track speeds the env makes of the action, and the readout shows `magnitude` and `theta`.
 
 ## Frozen feature extractors

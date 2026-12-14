@@ -316,7 +316,9 @@ def test_reward_and_termination_hooks(make_env):
     ([1.0, 0.5], [1.0 - 2.0 * math.sin(0.5), 1.0]),  # theta > 0: left is the inner track
     ([1.0, -0.5], [1.0, 1.0 - 2.0 * math.sin(0.5)]),  # theta < 0: swapped
     ([0.5, 1.0], [0.5 - math.sin(1.0), 0.5]),
-    ([2.0, -3.0], [1.0, 1.0 - 2.0 * math.sin(1.0)]),  # clipped to the action space
+    ([1.0, math.pi / 6], [0.0, 1.0]),  # pivot on the stopped left track
+    ([0.6, -math.pi / 2], [0.6, -0.6]),  # spin right on the spot
+    ([2.0, -3.0], [1.0, -1.0]),  # clipped to the action space: |theta| <= pi/2
     ([-0.5, 0.3], [0.0, 0.0]),  # no reverse
 ])
 def test_action_to_tracks(action, tracks):

@@ -36,8 +36,8 @@ waits for the robot.
 ``--policy`` drives the way an RL policy does: the joystick only covers its top half,
 and its knob is sent through ``env.step`` as the policy's [magnitude, theta] action. The
 magnitude is the knob's distance from the centre (scaled by the max speed) and theta its
-angle: straight up = 0, fully left = +1 (hardest left turn), fully right = -1. The robot
-can't reverse or spin on the spot, just as a policy can't. The side levers only show the
+angle in radians: straight up = 0, fully left = +pi/2 (spin left on the spot), fully
+right = -pi/2. The robot can't reverse, just as a policy can't. The side levers only show the
 track speeds the env makes of that action.
 
 Needs tkinter, which comes with Python (Debian/Ubuntu: sudo apt install python3-tk).
@@ -89,13 +89,13 @@ def arcade_mix(x: float, y: float) -> tuple[float, float]:
 def joystick_to_action(x: float, y: float) -> tuple[float, float]:
     """Knob position in the top half (x = right, y = forward >= 0) -> the env's
     [magnitude, theta] action: magnitude = distance from the centre (0..1), theta = the
-    angle from straight ahead, scaled so fully left = +1 and fully right = -1 (theta > 0
-    turns left, see RoboGym.action_to_tracks)."""
+    knob's angle from straight ahead [rad], fully left = +pi/2 and fully right = -pi/2
+    (theta > 0 turns left, see RoboGym.action_to_tracks)."""
     y = max(y, 0.0)
     magnitude = min(math.hypot(x, y), 1.0)
     if magnitude == 0.0:
         return 0.0, 0.0
-    return magnitude, -math.atan2(x, y) / (math.pi / 2) + 0.0  # + 0.0: no -0.0 straight ahead
+    return magnitude, -math.atan2(x, y) + 0.0  # + 0.0: no -0.0 straight ahead
 
 
 def to_photo(master: tk.Misc, rgb: np.ndarray) -> tk.PhotoImage:
@@ -1161,7 +1161,7 @@ def main() -> None:
                              "(env default 0.5; 0 = off)")
     parser.add_argument("--policy", action="store_true",
                         help="drive with the RL policy's action: a top-half joystick sends "
-                             "[magnitude, theta] through env.step (forward only, no spinning)")
+                             "[magnitude, theta] through env.step (forward only)")
     parser.add_argument("--no-plots", action="store_true",
                         help="don't open the plot window at start (the Plots button still does)")
     parser.add_argument("--plot-seconds", type=float, default=20.0,

@@ -70,11 +70,11 @@ def test_joystick_to_action_maps_the_knob_to_magnitude_and_theta():
     assert mc.joystick_to_action(0.0, 0.0) == (0.0, 0.0)
     assert mc.joystick_to_action(0.0, 1.0) == pytest.approx((1.0, 0.0))  # straight ahead
     assert mc.joystick_to_action(0.0, 0.5) == pytest.approx((0.5, 0.0))  # half speed
-    assert mc.joystick_to_action(-1.0, 0.0) == pytest.approx((1.0, 1.0))  # fully left: hardest left
-    assert mc.joystick_to_action(1.0, 0.0) == pytest.approx((1.0, -1.0))  # fully right
+    assert mc.joystick_to_action(-1.0, 0.0) == pytest.approx((1.0, math.pi / 2))  # fully left: spin left
+    assert mc.joystick_to_action(1.0, 0.0) == pytest.approx((1.0, -math.pi / 2))  # fully right
     s = math.sqrt(0.5)
-    assert mc.joystick_to_action(-s, s) == pytest.approx((1.0, 0.5))  # 45 deg left: half way
-    assert mc.joystick_to_action(0.3, -0.4) == pytest.approx((0.3, -1.0))  # below the middle: clamped
+    assert mc.joystick_to_action(-s, s) == pytest.approx((1.0, math.pi / 4))  # 45 deg left
+    assert mc.joystick_to_action(0.3, -0.4) == pytest.approx((0.3, -math.pi / 2))  # below the middle: clamped
 
 
 def _pump(root, seconds=None, until=None, timeout=10.0):
@@ -472,13 +472,13 @@ def test_policy_mode_sends_the_policys_action(root):
         assert sent[-1] == pytest.approx((0.8, 0.0))
         assert _pump(root, until=lambda: "magnitude 0.80   theta +0.00" in app.readout.get())
 
-        app.joystick.set(-1.0, 0.0)  # fully left: theta +1, the left track runs backwards
-        assert _pump(root, until=lambda: robot.cmd[0] < 0 < robot.cmd[1] == 204)
-        assert sent[-1] == pytest.approx((0.8, 1.0))
+        app.joystick.set(-1.0, 0.0)  # fully left: theta +pi/2, spins left on the spot
+        assert _pump(root, until=lambda: robot.cmd == [-204, 204])
+        assert sent[-1] == pytest.approx((0.8, math.pi / 2))
 
         app.left_lever.set(1.0)  # the side levers only show the tracks: no effect
         _pump(root, seconds=0.3)
-        assert robot.cmd[0] < 0 and sent[-1] == pytest.approx((0.8, 1.0))
+        assert robot.cmd == [-204, 204] and sent[-1] == pytest.approx((0.8, math.pi / 2))
 
         knob = types.SimpleNamespace(x=app.joystick.c, y=app.joystick.c + 50)  # below the centre
         app.joystick._press(knob)
