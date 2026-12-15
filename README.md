@@ -76,9 +76,7 @@ firmware: nothing to flash there.
 |---|---|---|
 | `image` | (120, 160, 3) uint8 | camera frame, RGB (size set by `image_shape`; absent with `camera="none"`) |
 | `delta_pose` | (3,) float32 | `[dx, dy, dθ]` since the last observation, in the robot's frame at that observation: metres forward, metres left, radians counter-clockwise |
-| `motor_turns` | (2,) float32 | `[left, right]` drive-sprocket turns since the last observation, **estimated** (see below) |
 | `distance` | (1,) float32 | ultrasonic range in metres; `max_distance` (4 m) when nothing is in range |
-| `dt` | (1,) float32 | time since the last observation, measured on the PC |
 | `robot_dt` | (1,) float32 | time since the robot's last packet, measured by the robot's own clock |
 | `accel` | (3,) float32 | MPU6050 accelerometer, **averaged over the step**, robot frame (x forward, y left, z up) in m/s², minus the at-rest reading taken at `reset()`: ~0 when still, + while speeding up, − while braking |
 
@@ -117,8 +115,9 @@ turns that into the PWM the robot gets, per track:
 The defaults are a reward of 0.0 and never terminating. Limit episode length with
 `gym.make("RoboGym-v0", max_episode_steps=200)` or `gymnasium.wrappers.TimeLimit`.
 
-`info` also carries the cumulative odometry since `reset()` (`pose`,
-`motor_turns_total`), `accel_raw`, `battery_v`, `imu_ok`, `watchdog_stopped`,
+`info` also carries, since the last observation, the `[left, right]` drive-sprocket turns
+(`motor_turns`, **estimated**, see below) and the time measured on the PC (`dt`, seconds);
+the cumulative odometry since `reset()` (`pose`, `motor_turns_total`), `accel_raw`, `battery_v`, `imu_ok`, `watchdog_stopped`,
 `robot_rebooted`, `latency`, `image_age`, the PWM the robot actually received (`pwm`),
 the action's PWM before smoothing and the deadzone (`pwm_target`), and with the safety
 layer on, `safety_trip`.

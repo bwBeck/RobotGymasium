@@ -108,17 +108,17 @@ def test_sketch_reports_sensors_and_motion(env):
     obs, _, _, _, info = env.step_tracks([0.8, 0.8])
     dx, dy, dth = obs["delta_pose"]
     # Motor model from rest: PWM 204 at 7.9 V -> ~2.48 rev/s with an 80 ms lag -> ~0.55 turns.
-    assert obs["motor_turns"][0] == pytest.approx(0.55, rel=0.15)
-    assert obs["motor_turns"][0] == pytest.approx(obs["motor_turns"][1])
-    assert dx == pytest.approx(obs["motor_turns"][0] * 3.14159 * 0.043, rel=0.02)
+    assert info["motor_turns"][0] == pytest.approx(0.55, rel=0.15)
+    assert info["motor_turns"][0] == pytest.approx(info["motor_turns"][1])
+    assert dx == pytest.approx(info["motor_turns"][0] * 3.14159 * 0.043, rel=0.02)
     assert abs(dy) < 1e-3 and abs(dth) < 1e-3
-    assert obs["robot_dt"][0] == pytest.approx(obs["dt"][0], abs=0.05)
+    assert obs["robot_dt"][0] == pytest.approx(info["dt"], abs=0.05)
     # The chip pushes +x while both tracks drive forward: it shows up as forward accel.
     assert obs["accel"][0] > 0.3 and abs(obs["accel"][1]) < 0.01 and abs(obs["accel"][2]) < 0.01
 
-    obs, *_ = env.step_tracks([-0.8, 0.8])  # turn left
+    obs, _, _, _, info = env.step_tracks([-0.8, 0.8])  # turn left
     assert obs["delta_pose"][2] > 0.3
-    assert obs["motor_turns"][0] < 0 < obs["motor_turns"][1]
+    assert info["motor_turns"][0] < 0 < info["motor_turns"][1]
 
 
 def test_sketch_timestamps_survive_the_micros_wraparound(env):

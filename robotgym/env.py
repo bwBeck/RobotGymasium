@@ -77,7 +77,7 @@ def imu_rotation(calibration: RobotCalibration) -> np.ndarray:
 
 
 # The action picks one entry from each: the speed, and the steering angle [rad] (+ = left).
-MAGNITUDES = np.linspace(0.0, 1.0, 5)  # 0, 1/6, ... 1
+MAGNITUDES = np.array([0.0, 0.5, 0.75, 1.  ])  # 0, 1/6, ... 1
 THETAS = np.linspace(-math.pi / 2, math.pi / 2, 5)  # -90, -60, ... +90 degrees; index 3 = straight
 
 
@@ -92,15 +92,16 @@ class RoboGym(gym.Env):
     image        (H, W, 3)  camera frame, uint8 RGB (absent if camera="none")
     delta_pose   (3,)       [dx, dy, dtheta] since the last observation, in the
                             robot frame at that observation [m, m, rad]
-    motor_turns  (2,)       [left, right] sprocket turns since the last
-                            observation (estimated: the motors have no encoders)
     distance     (1,)       ultrasonic range [m]; max_distance if nothing in range
-    dt           (1,)       host time since the last observation [s]
     robot_dt     (1,)       robot-clock time since the robot's last packet [s]
     accel        (3,)       mean acceleration since the last observation, robot
                             frame [m/s^2], minus the at-rest reading taken at
                             reset (so ~0 when still; raw value in info)
     ===========  =========  ====================================================
+
+    Not observed, but in ``info``, also since the last observation: ``motor_turns``, the
+    [left, right] sprocket turns (estimated: the motors have no encoders), and ``dt``, the
+    host time [s].
 
     Action: ``MultiDiscrete([7, 7])`` = [magnitude index, theta index], evenly spaced::
 
@@ -271,9 +272,7 @@ class RoboGym(gym.Env):
         if camera != "none":
             obs_spaces["image"] = spaces.Box(0, 255, (*self.image_shape, 3), np.uint8)
         obs_spaces["delta_pose"] = spaces.Box(-np.inf, np.inf, (3,), np.float32)
-        obs_spaces["motor_turns"] = spaces.Box(-np.inf, np.inf, (2,), np.float32)
         obs_spaces["distance"] = spaces.Box(0.0, self.max_distance, (1,), np.float32)
-        obs_spaces["dt"] = spaces.Box(0.0, np.inf, (1,), np.float32)
         obs_spaces["robot_dt"] = spaces.Box(0.0, np.inf, (1,), np.float32)
         obs_spaces["accel"] = spaces.Box(-np.inf, np.inf, (3,), np.float32)
         imu_rotation(self.calibration)  # reject a bad imu_forward now, not mid-episode
@@ -753,9 +752,7 @@ class RoboGym(gym.Env):
         distance = self.max_distance if state.distance is None else min(state.distance, self.max_distance)
 
         obs["delta_pose"] = np.array(dpose, dtype=np.float32)
-        obs["motor_turns"] = np.array(dturns, dtype=np.float32)
         obs["distance"] = np.array([distance], dtype=np.float32)
-        obs["dt"] = np.array([max(dt, 0.0)], dtype=np.float32)
         obs["robot_dt"] = np.array([robot_dt], dtype=np.float32)
         accel_raw = self._accel_robot(state)
         if accel_raw is None:
@@ -767,6 +764,7 @@ class RoboGym(gym.Env):
         info.update(
             accel_raw=None if accel_raw is None else accel_raw.astype(np.float32),
             pose=np.array([state.x, state.y, state.theta], dtype=np.float32),
+            motor_turns=np.array(dturns, dtype=np.float32),
             motor_turns_total=np.array([state.turns_left, state.turns_right], dtype=np.float32),
             battery_v=state.battery_v,
             distance_valid=state.distance is not None,
@@ -774,6 +772,7 @@ class RoboGym(gym.Env):
             imu_ok=state.imu_ok,
             watchdog_stopped=state.watchdog_stopped,
             robot_rebooted=rebooted,
+            dt=max(dt, 0.0),
             robot_time=state.t_us / 1e6,
             seq=state.seq,
         )

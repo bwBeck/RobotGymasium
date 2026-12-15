@@ -130,7 +130,7 @@ def format_readout(r: StepResult, policy: bool = False) -> str:
     if policy:
         magnitude, theta = RoboGym.action_values(r.action)
     dx, dy, dth = (float(v) for v in o["delta_pose"])
-    turns_l, turns_r = (float(v) for v in o["motor_turns"])
+    turns_l, turns_r = (float(v) for v in i["motor_turns"])
     ax, ay, az = (float(v) for v in o["accel"])
     x, y, th = (float(v) for v in i["pose"])
     pwm_l, pwm_r = i.get("pwm", (0, 0))
@@ -152,7 +152,7 @@ def format_readout(r: StepResult, policy: bool = False) -> str:
         f"delta_pose dx {dx:+.4f} m   dy {dy:+.4f} m   dtheta {dth:+.4f} rad",
         f"turns      left {turns_l:+.3f}   right {turns_r:+.3f}   (estimated)",
         f"accel      x {ax:+.2f}   y {ay:+.2f}   z {az:+.2f} m/s^2   (mean over the step)",
-        f"dt         {float(o['dt'][0]):.3f} s   robot_dt {float(o['robot_dt'][0]):.3f} s"
+        f"dt         {i['dt']:.3f} s   robot_dt {float(o['robot_dt'][0]):.3f} s"
         f"   latency {i.get('latency', 0.0):.3f} s",
         f"pose       x {x:+.3f} m   y {y:+.3f} m   theta {th:+.3f} rad   (since reset)",
         (f"action     [{r.action[0]}, {r.action[1]}]   magnitude {magnitude:.2f}"

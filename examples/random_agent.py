@@ -38,9 +38,9 @@ def run(env: RoboGym, steps: int) -> None:
         magnitude, theta = env.action_values(action)
         obs, reward, terminated, truncated, info = env.step(action)
         dx, dy, dth = obs["delta_pose"]
-        tl, tr = obs["motor_turns"]
+        tl, tr = info["motor_turns"]
         print(f"{t:5d}  {magnitude:.2f},{np.degrees(theta):+4.0f}    {dx:+.4f} {dy:+.4f} {dth:+.4f}  "
-              f"{tl:+.3f},{tr:+.3f}  {obs['distance'][0]:6.3f}  {obs['dt'][0]:.3f}  "
+              f"{tl:+.3f},{tr:+.3f}  {obs['distance'][0]:6.3f}  {info['dt']:.3f}  "
               f"{obs['robot_dt'][0]:.3f}  {reward:+.4f}")
         if terminated or truncated:
             print("episode over - resetting")

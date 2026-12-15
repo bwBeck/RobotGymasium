@@ -21,8 +21,10 @@ def test_reset_returns_zero_deltas_and_configures_the_camera(fake, make_env):
     obs, info = env.reset()
     assert env.observation_space.contains(obs)
     assert obs["image"].shape == (120, 160, 3) and obs["image"].std() > 10
-    for key in ("delta_pose", "motor_turns", "dt", "robot_dt", "accel"):
+    for key in ("delta_pose", "robot_dt", "accel"):
         assert not obs[key].any(), key
+    assert "motor_turns" not in obs and "dt" not in obs  # only in info
+    assert not info["motor_turns"].any() and info["dt"] == 0.0
     # Facing a wall 1.5 m away (sensor sits 9 cm ahead of the centre).
     assert obs["distance"][0] == pytest.approx(1.41, abs=0.02)
     assert info["imu_ok"] and info["battery_v"] == pytest.approx(7.9)
@@ -38,13 +40,13 @@ def test_forward_and_spin_show_up_in_the_observation(make_env):
     assert (reward, terminated, truncated) == (0.0, False, False)
     dx, dy, dth = obs["delta_pose"]
     assert dx > 0.01 and abs(dy) < 1e-3 and abs(dth) < 1e-3
-    assert obs["motor_turns"][0] > 0.1 and obs["motor_turns"][0] == pytest.approx(obs["motor_turns"][1])
+    assert info["motor_turns"][0] > 0.1 and info["motor_turns"][0] == pytest.approx(info["motor_turns"][1])
     assert info["pwm"] == (204, 204)
 
     for _ in range(2):
-        obs, *_ = env.step_tracks([-0.8, 0.8])  # left track back, right forward = turn left
+        obs, _, _, _, info = env.step_tracks([-0.8, 0.8])  # left track back, right forward = turn left
     assert obs["delta_pose"][2] > 0.1  # counter-clockwise is positive
-    assert obs["motor_turns"][0] < 0 < obs["motor_turns"][1]
+    assert info["motor_turns"][0] < 0 < info["motor_turns"][1]
 
 
 def test_deltas_add_up_to_the_cumulative_odometry(make_env):
@@ -60,9 +62,9 @@ def test_deltas_add_up_to_the_cumulative_odometry(make_env):
         c, s = math.cos(heading), math.sin(heading)
         position += (c * dx - s * dy, s * dx + c * dy)  # back into the odometry frame
         heading += dth
-        turns += obs["motor_turns"]
+        turns += info["motor_turns"]
         robot_time += obs["robot_dt"][0]
-        assert obs["dt"][0] == pytest.approx(obs["robot_dt"][0], abs=0.05)
+        assert info["dt"] == pytest.approx(obs["robot_dt"][0], abs=0.05)
     np.testing.assert_allclose(position, info["pose"][:2], atol=2e-3)
     assert heading == pytest.approx(info["pose"][2], abs=2e-3)
     np.testing.assert_allclose(turns, info["motor_turns_total"], atol=2e-3)
