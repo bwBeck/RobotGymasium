@@ -1,6 +1,8 @@
 """Safety layer: stops the robot when its sensors disagree with what it was told to do.
 
-``RoboGym`` (always, as ``env.safety``) checks every step for three things:
+``RoboGym`` (always, as ``env.safety``) checks every step for three things. Checks 1 and 2
+are off by default (``check_stall`` / ``check_no_turn`` in :class:`SafetyConfig`); only the
+obstacle check runs unless you turn them on:
 
 1. **stall**: ``x`` is how much the forward command (the mean of the two tracks' PWM)
    changed since the previous step. When ``|x| > stall_offset`` (b, 50), the forward
@@ -54,6 +56,8 @@ class SafetyConfig:
     accel x vs ΔPWM (which draws the stall line) and yaw rate vs PWM L-R show what the
     robot really does."""
 
+    check_stall: bool = False  # the stall check (off: it misfired; tune it before turning it back on)
+    check_no_turn: bool = False  # the no-turn check (off, likewise)
     stall_offset: float = 50.0  # b: stall is checked once the forward PWM changes by more than this...
     stall_slope: float = 0.001  # n: ...and needs |accel x| >= |n (|change| - b)| [m/s^2 per PWM]
     pwm_threshold: int = 100  # no-turn check applies while either |PWM| is above this
@@ -142,11 +146,11 @@ class SafetyLayer:
         change = ((left - prev_pwm[0]) + (right - prev_pwm[1])) / 2  # of the forward command
         need = c.stall_min_accel(change)
         accel_x = float(obs["accel"][0])
-        if need is not None and abs(accel_x) < need:
+        if c.check_stall and need is not None and abs(accel_x) < need:
             return self._latch("stall", f"STALL: forward PWM changed by {change:+g} but accel x was "
                                         f"{accel_x:+.3f} m/s² (needs ±{need:.2f})")
 
-        if max(abs(left), abs(right)) <= c.pwm_threshold:
+        if not c.check_no_turn or max(abs(left), abs(right)) <= c.pwm_threshold:
             return None
         diff = left - right
         yaw_rate = math.degrees(float(obs["delta_pose"][2]) / robot_dt)

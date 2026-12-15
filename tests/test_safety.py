@@ -23,8 +23,11 @@ def _step(accel_x=0.0, yaw_deg_s=0.0, distance=2.0, robot_dt=0.2, **info):
     return obs, info
 
 
+_MOTION_CHECKS = {"check_stall": True, "check_no_turn": True}  # off by default
+
+
 def _check(prev, pwm, **step):
-    layer = SafetyLayer()
+    layer = SafetyLayer(SafetyConfig(**_MOTION_CHECKS))
     return layer.check(prev, pwm, *_step(**step)), layer
 
 
@@ -67,6 +70,12 @@ def test_stall_judges_the_change_in_forward_speed():
 def test_stall_needs_more_acceleration_the_bigger_the_change(prev, pwm, accel_x, trips):
     trip, _ = _check(prev, pwm, accel_x=accel_x)
     assert (trip is not None and trip.trigger == "stall") == trips, trip
+
+
+def test_motion_checks_are_off_by_default():
+    layer = SafetyLayer()
+    assert layer.check((0, 0), (150, 150), *_step(accel_x=0.0)) is None  # would be a stall
+    assert layer.check((0, 0), (200, -200), *_step(yaw_deg_s=0.0)) is None  # would be no turn
 
 
 def test_stall_line():
@@ -141,7 +150,7 @@ def test_a_trip_latches_until_cleared():
 
 
 def test_thresholds_come_from_the_config():
-    layer = SafetyLayer(SafetyConfig(min_distance=0.5, stall_slope=0.01))
+    layer = SafetyLayer(SafetyConfig(min_distance=0.5, stall_slope=0.01, **_MOTION_CHECKS))
     assert layer.command((50, 50), 0.4) == (0, 0)
     layer.clear()
     trip = layer.check((0, 0), (150, 150), *_step(accel_x=0.5))  # the default line needs 0.1
@@ -156,7 +165,7 @@ def robot_env(request):
     robot_class, kwargs = getattr(request, "param", (SimRobot, {}))
     with FakeRobotServer(robot=robot_class(**kwargs)) as fake:
         env = RoboGym(**fake.env_kwargs(), **FAST, camera="none")
-        env.safety.config.recover = False  # these tests check the latch
+        env.safety.config = SafetyConfig(**_MOTION_CHECKS)  # no recovery: these tests check the latch
         try:
             yield env, fake.robot
         finally:
@@ -353,7 +362,7 @@ def test_recovery_turns_by_the_measured_angle_and_learns_the_rate():
 
 def test_recovery_backs_off_forwards_after_reversing_into_a_wall():
     with FakeRobotServer(robot=SimRobot(start=(0.12, 1.5, 0.0))) as fake:  # back against the wall
-        env = _recovering_env(fake)
+        env = _recovering_env(fake, **_MOTION_CHECKS)
         try:
             env.reset()
             _, _, _, _, info = env.step_tracks([-0.6, -0.6])
