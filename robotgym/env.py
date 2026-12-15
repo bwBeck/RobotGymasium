@@ -76,7 +76,10 @@ def imu_rotation(calibration: RobotCalibration) -> np.ndarray:
     return np.array([forward, np.cross(up, forward), up])
 
 
-MAX_THETA = math.pi / 2  # the action's steering range: theta in -pi/2..pi/2 [rad]
+# The action picks one entry from each: the speed, and the steering angle [rad] (+ = left).
+MAGNITUDES = np.linspace(0.0, 1.0, 5)  # 0, 1/6, ... 1
+THETAS = np.linspace(-math.pi / 2, math.pi / 2, 5)  # -90, -60, ... +90 degrees; index 3 = straight
+
 
 class RoboGym(gym.Env):
     """Gymnasium environment for the ELEGOO Conqueror robot tank.
@@ -99,9 +102,16 @@ class RoboGym(gym.Env):
                             reset (so ~0 when still; raw value in info)
     ===========  =========  ====================================================
 
-    Action: ``Box([0, -pi/2], [1, pi/2])`` = [magnitude, theta]. ``magnitude`` (0..1) sets
-    the speed, ``theta`` (-pi/2..pi/2 rad) the steering; :meth:`action_to_tracks` turns them into the
-    [left, right] track speeds::
+    Action: ``MultiDiscrete([7, 7])`` = [magnitude index, theta index], evenly spaced::
+
+        index              0     1     2     3     4     5     6
+        magnitude          0    1/6   1/3   1/2   2/3   5/6    1
+        theta [degrees]  -90   -60   -30     0   +30   +60   +90
+
+    ``magnitude`` sets the speed, ``theta`` the steering (+ = left), so [6, 3] is full speed
+    straight ahead and [0, anything] stops. :meth:`action_values` looks the two up (e.g. in a
+    ``reward_fn``, which gets the indices), :meth:`nearest_action` goes the other way and
+    :meth:`action_to_tracks` gives the [left, right] track speeds::
 
         theta >= 0:  left = m - 2 m sin(theta),  right = m    (turns left)
         theta <  0:  left = m,  right = m - 2 m sin(|theta|)  (turns right)
@@ -268,8 +278,7 @@ class RoboGym(gym.Env):
         obs_spaces["accel"] = spaces.Box(-np.inf, np.inf, (3,), np.float32)
         imu_rotation(self.calibration)  # reject a bad imu_forward now, not mid-episode
         self.observation_space = spaces.Dict(obs_spaces)
-        self.action_space = spaces.Box(np.array([0.0, -MAX_THETA], np.float32),
-                                       np.array([1.0, MAX_THETA], np.float32))
+        self.action_space = spaces.MultiDiscrete([len(MAGNITUDES), len(THETAS)])
 
         self._link: RobotLink | None = None
         self._camera: StreamCamera | SnapshotCamera | None = None
@@ -331,27 +340,40 @@ class RoboGym(gym.Env):
         return obs, info
 
     @staticmethod
-    def action_to_tracks(action) -> np.ndarray:
-        """[magnitude, theta] -> [left, right] track speeds (each -1..1), see the class doc.
+    def action_values(action) -> tuple[float, float]:
+        """[magnitude index, theta index] -> (magnitude, theta [rad]), see the class doc.
 
-        Out-of-range values are clipped to the action space first.
+        Floats are refused, so a continuous [magnitude, theta] can't pass for indices.
         """
-        a = np.asarray(action, dtype=np.float32).reshape(-1)
-        if a.shape != (2,) or not np.all(np.isfinite(a)):
-            raise ValueError(f"action must be two finite numbers, got {action!r}")
-        m = float(np.clip(a[0], 0.0, 1.0))
-        theta = float(np.clip(a[1], -MAX_THETA, MAX_THETA))
-        inner = m - 2.0 * m * math.sin(abs(theta))
+        a = np.asarray(action).reshape(-1)
+        if (a.shape != (2,) or not np.issubdtype(a.dtype, np.integer)
+                or not (0 <= a[0] < len(MAGNITUDES) and 0 <= a[1] < len(THETAS))):
+            raise ValueError(f"action must be two integers, [0..{len(MAGNITUDES) - 1}, "
+                             f"0..{len(THETAS) - 1}], got {action!r}")
+        return float(MAGNITUDES[a[0]]), float(THETAS[a[1]])
+
+    @staticmethod
+    def nearest_action(magnitude: float, theta: float) -> np.ndarray:
+        """The action closest to a continuous magnitude (0..1) and theta [rad]."""
+        return np.array([np.abs(MAGNITUDES - magnitude).argmin(),
+                         np.abs(THETAS - theta).argmin()], dtype=np.int64)
+
+    @staticmethod
+    def action_to_tracks(action) -> np.ndarray:
+        """[magnitude index, theta index] -> [left, right] track speeds (each -1..1), see
+        the class doc."""
+        m, theta = RoboGym.action_values(action)
+        # Rounded: at 30 degrees the inner track is exactly 0, not 1e-16 (which min_pwm would drive).
+        inner = round(m - 2.0 * m * math.sin(abs(theta)), 9)
         left, right = (inner, m) if theta > 0 else (m, inner)
         return np.array([left, right], dtype=np.float32)
 
     def step(self, action):
-        """Runs one [magnitude, theta] action; see the class doc."""
+        """Runs one [magnitude index, theta index] action; see the class doc."""
         if self._needs_reset:
             raise gym.error.ResetNeeded("call reset() before step()")
-        a = np.asarray(action, dtype=np.float32).reshape(-1)
-        tracks = self.action_to_tracks(a)  # validates
-        return self._step_tracks(tracks, np.clip(a, self.action_space.low, self.action_space.high))
+        tracks = self.action_to_tracks(action)  # validates
+        return self._step_tracks(tracks, np.asarray(action, dtype=np.int64).reshape(-1))
 
     def step_tracks(self, tracks):
         """Like :meth:`step`, but with raw [left, right] track speeds (each -1..1, sign =

@@ -77,6 +77,13 @@ def test_joystick_to_action_maps_the_knob_to_magnitude_and_theta():
     assert mc.joystick_to_action(0.3, -0.4) == pytest.approx((0.3, -math.pi / 2))  # below the middle: clamped
 
 
+def test_policy_action_snaps_to_the_grid_below_the_max_speed():
+    assert list(mc.policy_action(1.0, 0.0, 1.0)) == [6, 3]
+    assert list(mc.policy_action(0.0, 0.0, 1.0)) == [0, 3]
+    assert list(mc.policy_action(1.0, math.radians(50), 0.5)) == [3, 5]
+    assert list(mc.policy_action(1.0, 0.0, 0.6)) == [3, 3]  # 2/3 is nearer, but above the limit
+
+
 def _pump(root, seconds=None, until=None, timeout=10.0):
     deadline = time.monotonic() + (seconds if seconds is not None else timeout)
     while time.monotonic() < deadline:
@@ -465,20 +472,20 @@ def test_policy_mode_sends_the_policys_action(root):
     with _running_app(root, robot=SimRobot(start=(0.5, 1.5, 0.0)), policy=True) as (app, robot):  # room ahead
         sent = []
         step = app.env.step
-        app.env.step = lambda action: sent.append(tuple(float(v) for v in action)) or step(action)
-        app.joystick.set(0.0, 1.0)  # straight up: magnitude 1 (x max speed 0.8), theta 0
-        assert _lever_value(app.left_lever) == _lever_value(app.right_lever) == pytest.approx(1.0)
-        assert _pump(root, until=lambda: robot.cmd == [204, 204])
-        assert sent[-1] == pytest.approx((0.8, 0.0))
-        assert _pump(root, until=lambda: "magnitude 0.80   theta +0.00" in app.readout.get())
+        app.env.step = lambda action: sent.append(list(action)) or step(action)
+        app.joystick.set(0.0, 1.0)  # straight up: the fastest level below max speed 0.8, theta 0
+        assert _lever_value(app.left_lever) == _lever_value(app.right_lever) == pytest.approx(2 / 3)
+        assert _pump(root, until=lambda: robot.cmd == [170, 170])
+        assert sent[-1] == [4, 3]
+        assert _pump(root, until=lambda: "[4, 3]   magnitude 0.67   theta +0 deg" in app.readout.get())
 
-        app.joystick.set(-1.0, 0.0)  # fully left: theta +pi/2, spins left on the spot
-        assert _pump(root, until=lambda: robot.cmd == [-204, 204])
-        assert sent[-1] == pytest.approx((0.8, math.pi / 2))
+        app.joystick.set(-1.0, 0.0)  # fully left: theta +90, spins left on the spot
+        assert _pump(root, until=lambda: robot.cmd == [-170, 170])
+        assert sent[-1] == [4, 6]
 
         app.left_lever.set(1.0)  # the side levers only show the tracks: no effect
         _pump(root, seconds=0.3)
-        assert robot.cmd == [-204, 204] and sent[-1] == pytest.approx((0.8, math.pi / 2))
+        assert robot.cmd == [-170, 170] and sent[-1] == [4, 6]
 
         knob = types.SimpleNamespace(x=app.joystick.c, y=app.joystick.c + 50)  # below the centre
         app.joystick._press(knob)

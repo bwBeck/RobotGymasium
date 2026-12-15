@@ -19,7 +19,7 @@ def reward_fn(obs, action, info):
     """Example task: drive forward, keep away from obstacles, don't waste energy."""
     forward = float(obs["delta_pose"][0])
     too_close = float(obs["distance"][0]) < 0.20
-    return forward - 0.05 * too_close - 0.001 * float(np.abs(action).sum())
+    return forward - 0.05 * too_close - 0.001 * RoboGym.action_values(action)[0]
 
 
 def terminated_fn(obs, info):
@@ -30,15 +30,16 @@ def run(env: RoboGym, steps: int) -> None:
     obs, info = env.reset()
     print(f"battery {info['battery_v']:.2f} V, distance {obs['distance'][0]:.2f} m, "
           f"image {obs['image'].shape if 'image' in obs else 'off'}")
-    print(" step  action(m,th)    dx[m]   dy[m]  dth[rad] turns(L,R)     dist[m]  dt[s] robot_dt  reward")
+    print(" step  action(m,deg)   dx[m]   dy[m]  dth[rad] turns(L,R)     dist[m]  dt[s] robot_dt  reward")
     for t in range(steps):
         action = env.action_space.sample()
-        action[0] *= 0.7  # [magnitude, theta]
-        action[1] *= 0.5  # bias towards driving, less spinning
+        action[0] = min(action[0], 4)  # [magnitude index, theta index]: at most 2/3 speed
+        action[1] = np.clip(action[1], 1, 5)  # up to +-60 degrees: no spinning on the spot
+        magnitude, theta = env.action_values(action)
         obs, reward, terminated, truncated, info = env.step(action)
         dx, dy, dth = obs["delta_pose"]
         tl, tr = obs["motor_turns"]
-        print(f"{t:5d}  {action[0]:+.2f},{action[1]:+.2f}   {dx:+.4f} {dy:+.4f} {dth:+.4f}  "
+        print(f"{t:5d}  {magnitude:.2f},{np.degrees(theta):+4.0f}    {dx:+.4f} {dy:+.4f} {dth:+.4f}  "
               f"{tl:+.3f},{tr:+.3f}  {obs['distance'][0]:6.3f}  {obs['dt'][0]:.3f}  "
               f"{obs['robot_dt'][0]:.3f}  {reward:+.4f}")
         if terminated or truncated:

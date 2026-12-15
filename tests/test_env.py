@@ -285,12 +285,11 @@ def test_smoothing_restarts_once_the_robot_stopped_itself(fake, make_env):
 def test_invalid_use_is_rejected(make_env):
     env = make_env(camera="none")
     with pytest.raises(gym.error.ResetNeeded):
-        env.step([0.0, 0.0])
+        env.step([0, 3])
     env.reset()
-    with pytest.raises(ValueError):
-        env.step([0.0, 0.0, 0.0])
-    with pytest.raises(ValueError):
-        env.step([float("nan"), 0.0])
+    for bad in ([0, 3, 0], [7, 3], [0, 7], [-1, 3], [1.0, 0.0]):  # the last: a continuous action
+        with pytest.raises(ValueError):
+            env.step(bad)
     with pytest.raises(ValueError):
         RoboGym(camera="webcam")
     with pytest.raises(ValueError):
@@ -302,36 +301,50 @@ def test_invalid_use_is_rejected(make_env):
 def test_reward_and_termination_hooks(make_env):
     env = make_env(
         camera="none",
-        reward_fn=lambda obs, action, info: float(obs["delta_pose"][0]) - 0.01 * float(np.abs(action).sum()),
+        reward_fn=lambda obs, action, info: float(obs["delta_pose"][0]) - 0.01 * RoboGym.action_values(action)[0],
         terminated_fn=lambda obs, info: obs["distance"][0] < 5.0,
     )
     env.reset()
-    _, reward, terminated, _, _ = env.step([1.0, 0.0])
+    _, reward, terminated, _, _ = env.step([6, 3])
     assert reward > 0 and terminated
 
 
 @pytest.mark.parametrize("action, tracks", [
-    ([0.0, 0.7], [0.0, 0.0]),
-    ([0.8, 0.0], [0.8, 0.8]),
-    ([1.0, 0.5], [1.0 - 2.0 * math.sin(0.5), 1.0]),  # theta > 0: left is the inner track
-    ([1.0, -0.5], [1.0, 1.0 - 2.0 * math.sin(0.5)]),  # theta < 0: swapped
-    ([0.5, 1.0], [0.5 - math.sin(1.0), 0.5]),
-    ([1.0, math.pi / 6], [0.0, 1.0]),  # pivot on the stopped left track
-    ([0.6, -math.pi / 2], [0.6, -0.6]),  # spin right on the spot
-    ([2.0, -3.0], [1.0, -1.0]),  # clipped to the action space: |theta| <= pi/2
-    ([-0.5, 0.3], [0.0, 0.0]),  # no reverse
+    ([0, 5], [0.0, 0.0]),  # no magnitude: stopped, whatever theta says
+    ([4, 3], [2 / 3, 2 / 3]),  # straight
+    ([6, 5], [1.0 - math.sqrt(3), 1.0]),  # 60 degrees left: left is the inner track
+    ([6, 1], [1.0, 1.0 - math.sqrt(3)]),  # 60 degrees right: swapped
+    ([6, 4], [0.0, 1.0]),  # pivot on the stopped left track
+    ([3, 0], [0.5, -0.5]),  # spin right on the spot
+    ([3, 6], [-0.5, 0.5]),  # spin left
 ])
 def test_action_to_tracks(action, tracks):
     np.testing.assert_allclose(RoboGym.action_to_tracks(action), tracks, atol=1e-6)
 
 
+def test_action_space_and_its_values():
+    env = RoboGym(camera="none")
+    assert env.action_space == gym.spaces.MultiDiscrete([7, 7])
+    assert env.action_values([0, 0]) == pytest.approx((0.0, -math.pi / 2))
+    assert env.action_values([6, 3]) == (1.0, 0.0)
+    for action in np.ndindex(7, 7):
+        assert tuple(env.nearest_action(*env.action_values(action))) == action
+    assert list(env.nearest_action(0.55, math.radians(40))) == [3, 4]
+
+
+def test_a_stopped_inner_track_stays_stopped_with_min_pwm(make_env):
+    env = make_env(camera="none", action_duration=0.0, min_pwm=120)
+    env.reset()
+    assert env.step([6, 4])[4]["pwm"] == (0, 255)
+
+
 def test_step_drives_the_tracks_from_magnitude_and_theta(make_env):
     env = make_env(camera="none", action_duration=0.0)  # DIRECT: no smoothing, no deadzone
     env.reset()
-    assert env.step([0.5, 0.0])[4]["pwm"] == (128, 128)
-    left = round(255 * (1.0 - 2.0 * math.sin(0.25)))
-    assert env.step([1.0, 0.25])[4]["pwm"] == (left, 255)  # turns left
-    assert env.step([1.0, -0.25])[4]["pwm"] == (255, left)  # turns right
+    assert env.step([3, 3])[4]["pwm"] == (128, 128)
+    left = round(255 * (1.0 - math.sqrt(3)))
+    assert env.step([6, 5])[4]["pwm"] == (left, 255)  # turns left
+    assert env.step([6, 1])[4]["pwm"] == (255, left)  # turns right
     with pytest.raises(ValueError):
         env.step_tracks([0.0, 0.0, 0.0])
 
@@ -351,7 +364,7 @@ def test_gym_make_with_time_limit(fake):
     env = gym.make("RoboGym-v0", max_episode_steps=3, camera="none", **fake.env_kwargs(), **FAST)
     try:
         env.reset()
-        truncated = [env.step(env.action_space.sample() * 0.3)[3] for _ in range(3)]
+        truncated = [env.step(env.action_space.sample())[3] for _ in range(3)]
         assert truncated == [False, False, True]
     finally:
         env.close()

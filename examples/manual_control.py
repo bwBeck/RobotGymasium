@@ -34,10 +34,10 @@ as fast as the robot answers (~5 Hz) with whatever the levers say, so the window
 waits for the robot.
 
 ``--policy`` drives the way an RL policy does: the joystick only covers its top half,
-and its knob is sent through ``env.step`` as the policy's [magnitude, theta] action. The
-magnitude is the knob's distance from the centre (scaled by the max speed) and theta its
-angle in radians: straight up = 0, fully left = +pi/2 (spin left on the spot), fully
-right = -pi/2. The robot can't reverse, just as a policy can't. The side levers only show the
+and its knob is sent through ``env.step`` as the policy's action. The magnitude is the
+knob's distance from the centre (scaled by the max speed) and theta its angle: straight
+up = 0, fully left = +90 degrees (spin left on the spot), fully right = -90. Each snaps to
+the nearest of the action's 7 levels, the magnitude never above the max speed. The robot can't reverse, just as a policy can't. The side levers only show the
 track speeds the env makes of that action.
 
 Needs tkinter, which comes with Python (Debian/Ubuntu: sudo apt install python3-tk).
@@ -62,6 +62,7 @@ import numpy as np
 from PIL import Image
 
 from robotgym import RoboGym, RobotConnectionError, SafetyConfig, SafetyTrip
+from robotgym.env import MAGNITUDES
 from robotgym.fake_robot import FakeRobotServer
 
 logger = logging.getLogger("manual_control")
@@ -87,8 +88,8 @@ def arcade_mix(x: float, y: float) -> tuple[float, float]:
 
 
 def joystick_to_action(x: float, y: float) -> tuple[float, float]:
-    """Knob position in the top half (x = right, y = forward >= 0) -> the env's
-    [magnitude, theta] action: magnitude = distance from the centre (0..1), theta = the
+    """Knob position in the top half (x = right, y = forward >= 0) -> (magnitude, theta),
+    which :func:`policy_action` snaps to an env action: magnitude = distance from the centre (0..1), theta = the
     knob's angle from straight ahead [rad], fully left = +pi/2 and fully right = -pi/2
     (theta > 0 turns left, see RoboGym.action_to_tracks)."""
     y = max(y, 0.0)
@@ -96,6 +97,15 @@ def joystick_to_action(x: float, y: float) -> tuple[float, float]:
     if magnitude == 0.0:
         return 0.0, 0.0
     return magnitude, -math.atan2(x, y) + 0.0  # + 0.0: no -0.0 straight ahead
+
+
+def policy_action(magnitude: float, theta: float, max_speed: float) -> np.ndarray:
+    """The env action (two indices) nearest to the joystick's (magnitude, theta), with the
+    magnitude scaled by ``max_speed`` and never above it."""
+    action = RoboGym.nearest_action(magnitude * max_speed, theta)
+    fastest = np.flatnonzero(MAGNITUDES <= max_speed + 1e-6)[-1]
+    action[0] = min(action[0], fastest)
+    return action
 
 
 def to_photo(master: tk.Misc, rgb: np.ndarray) -> tk.PhotoImage:
@@ -117,6 +127,8 @@ class StepResult:
 
 def format_readout(r: StepResult, policy: bool = False) -> str:
     o, i = r.obs, r.info
+    if policy:
+        magnitude, theta = RoboGym.action_values(r.action)
     dx, dy, dth = (float(v) for v in o["delta_pose"])
     turns_l, turns_r = (float(v) for v in o["motor_turns"])
     ax, ay, az = (float(v) for v in o["accel"])
@@ -143,7 +155,8 @@ def format_readout(r: StepResult, policy: bool = False) -> str:
         f"dt         {float(o['dt'][0]):.3f} s   robot_dt {float(o['robot_dt'][0]):.3f} s"
         f"   latency {i.get('latency', 0.0):.3f} s",
         f"pose       x {x:+.3f} m   y {y:+.3f} m   theta {th:+.3f} rad   (since reset)",
-        (f"action     magnitude {r.action[0]:.2f}   theta {r.action[1]:+.2f}   {r.rate:.1f} steps/s"
+        (f"action     [{r.action[0]}, {r.action[1]}]   magnitude {magnitude:.2f}"
+         f"   theta {math.degrees(theta):+.0f} deg   {r.rate:.1f} steps/s"
          if policy else
          f"action     left {r.action[0]:+.2f}   right {r.action[1]:+.2f}   {r.rate:.1f} steps/s"),
         f"PWM        sent {pwm_l:+d} / {pwm_r:+d}   target {target_l:+d} / {target_r:+d}"
@@ -157,8 +170,8 @@ class Shared:
 
     def __init__(self, max_speed: float, policy: bool = False):
         self._lock = threading.Lock()
-        self.policy = policy  # True: the command is a [magnitude, theta] action for env.step
-        self._command = (0.0, 0.0)  # [left, right] from the levers, -1..1, before max speed
+        self.policy = policy  # True: the command is the joystick's (magnitude, theta)
+        self._command = (0.0, 0.0)  # that, or [left, right] from the levers, -1..1; before max speed
         self._max_speed = max_speed
         self._ui_alive = time.monotonic()
         self._reset_requested = False
@@ -185,16 +198,20 @@ class Shared:
             self._ui_alive = time.monotonic()
 
     def action(self) -> np.ndarray:
-        """The levers as an env action (track speeds, or [magnitude, theta] with ``policy``);
+        """The levers as track speeds, or with ``policy`` as an env action (two indices);
         zero if the window has stopped refreshing. The max speed scales the speeds, or only
         the magnitude."""
         with self._lock:
             command, speed, alive = self._command, self._max_speed, self._ui_alive
         if time.monotonic() - alive > UI_STALE_S:
-            return np.zeros(2, dtype=np.float32)
+            return self.stop_action()
         if self.policy:
-            return np.array([command[0] * speed, command[1]], dtype=np.float32)
+            return policy_action(*command, speed)
         return np.array(command, dtype=np.float32) * speed
+
+    def stop_action(self) -> np.ndarray:
+        """What :meth:`action` returns to stand still."""
+        return RoboGym.nearest_action(0.0, 0.0) if self.policy else np.zeros(2, dtype=np.float32)
 
     def request_reset(self) -> None:
         with self._lock:
@@ -327,7 +344,7 @@ class EnvRunner(threading.Thread):
 
     def _reset(self) -> None:
         obs, info = self.env.reset()
-        self._publish(obs, info, np.zeros(2, dtype=np.float32), 0.0)
+        self._publish(obs, info, self.shared.stop_action(), 0.0)
 
     def _publish(self, obs: dict, info: dict, action: np.ndarray, rate: float) -> None:
         self._count += 1
@@ -800,7 +817,7 @@ class ManualControlApp:
                  plot_seconds: float = 20.0, policy: bool = False):
         self.root = root
         self.env = env
-        self.policy = policy  # the joystick sends the RL policy's [magnitude, theta] action
+        self.policy = policy  # the joystick sends the RL policy's action
         self.shared = Shared(max_speed, policy=policy)
         self.runner = EnvRunner(env, self.shared)
         self.closing = False
@@ -812,7 +829,7 @@ class ManualControlApp:
         self._camera_photo: tk.PhotoImage | None = None
         self._obs_photo: tk.PhotoImage | None = None
         self._command = (0.0, 0.0)  # [left, right], -1..1: what all three levers show
-        self._action = (0.0, 0.0)  # with policy: the [magnitude, theta] the joystick sets
+        self._action = (0.0, 0.0)  # with policy: the (magnitude, theta) the joystick sets
         self._received = (0, 0)  # [left, right] PWM the robot got in the latest step
         self._max_speed = max_speed
         self._tick_error: str | None = None
@@ -981,7 +998,7 @@ class ManualControlApp:
         ttk.Button(buttons, text="Reset odometry", command=self.reset_odometry, takefocus=False).pack(
             side="left")
         ttk.Label(right, foreground="#5f6b7a", justify="left",
-                  text=("Joystick: the policy's action, [magnitude, theta].\n"
+                  text=("Joystick: the policy's action, 7 speeds x 7 angles.\n"
                         "Side levers: the track speeds it makes (display only).\n"
                         if self.policy else
                         "Joystick: drive and turn.  Side levers: one track each.\n")
@@ -1025,10 +1042,12 @@ class ManualControlApp:
             self._on_track(index, 0.0)  # only this lever's track stops
 
     def _set_action(self, magnitude: float, theta: float) -> None:
-        """Policy mode: sends [magnitude, theta]; the side levers show its track speeds."""
+        """Policy mode: sends (magnitude, theta); the side levers show the track speeds of
+        the env action it snaps to."""
         self._action = (magnitude, theta)
         self.shared.set_command(magnitude, theta)
-        self._command = tuple(float(v) for v in self.env.action_to_tracks([magnitude, theta]))
+        self._command = tuple(float(v) for v in self.env.action_to_tracks(
+            policy_action(magnitude, theta, self._max_speed)))
         self._draw_track_levers()
 
     def _set_command(self, left: float, right: float) -> None:
@@ -1045,7 +1064,10 @@ class ManualControlApp:
         self._max_speed = speed
         self.shared.set_max_speed(speed)
         self.speed_text.set(f"{speed:.0%}")
-        self._draw_track_levers()
+        if self.policy:
+            self._set_action(*self._action)  # the max speed changes which action it snaps to
+        else:
+            self._draw_track_levers()
 
     def _tick(self) -> None:
         if self.closing:
@@ -1161,7 +1183,7 @@ def main() -> None:
                              "(env default 0.5; 0 = off)")
     parser.add_argument("--policy", action="store_true",
                         help="drive with the RL policy's action: a top-half joystick sends "
-                             "[magnitude, theta] through env.step (forward only)")
+                             "one of 7 speeds x 7 angles through env.step (forward only)")
     parser.add_argument("--no-plots", action="store_true",
                         help="don't open the plot window at start (the Plots button still does)")
     parser.add_argument("--plot-seconds", type=float, default=20.0,

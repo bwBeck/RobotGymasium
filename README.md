@@ -8,7 +8,7 @@ from robotgym import RoboGym
 
 env = RoboGym()                       # PC joined to the robot's "ELEGOO-xxxxxxxx" WiFi
 obs, info = env.reset()
-obs, reward, terminated, truncated, info = env.step([0.5, 0.0])   # [magnitude 0..1, theta -pi/2..pi/2]
+obs, reward, terminated, truncated, info = env.step([4, 3])   # [speed 0..6, steering 0..6]
 env.close()
 ```
 
@@ -17,20 +17,34 @@ It has two halves:
 * **`arduino/RoboGym/RoboGym.ino`**, the robot side, flashed to the tank's Arduino UNO.
   It drives the tracks and reports the robot's sensors.
 * **`robotgym`**, a Python package containing the `RoboGym` class (a `gymnasium.Env`).
-  `step(action)` turns `[magnitude, theta]` into track speeds, sends them and returns
+  `step(action)` turns the action into track speeds, sends them and returns
   once the robot has reported back.
 
 ### Action
 
-`[magnitude, theta]`: `magnitude` in 0..1 sets the speed, `theta` in −π/2..π/2 (rad) the steering.
-`RoboGym.action_to_tracks` turns it into the `[left, right]` track speeds:
+`MultiDiscrete([7, 7])` = `[magnitude index, theta index]`. `magnitude` sets the speed, `theta`
+the steering:
+
+| index | 0 | 1 | 2 | 3 | 4 | 5 | 6 |
+|---|---|---|---|---|---|---|---|
+| magnitude | 0 | 1/6 | 1/3 | 1/2 | 2/3 | 5/6 | 1 |
+| theta | −90° | −60° | −30° | 0 | +30° | +60° | +90° |
+
+So `[6, 3]` is full speed straight ahead, and `[0, anything]` stops. `reward_fn` gets the
+indices; `RoboGym.action_values(action)` returns the magnitude and theta (rad) behind them, and
+`RoboGym.nearest_action(magnitude, theta)` goes the other way.
+
+With the default `pwm_deadzone` (120) magnitudes 1/6 and 1/3 (PWM 42 and 85) don't move the
+robot. Pass `min_pwm=120` to spread the non-zero speeds over PWM 120–255 instead.
+
+`RoboGym.action_to_tracks` turns the action into the `[left, right]` track speeds:
 
 | theta | left | right |
 |---|---|---|
 | > 0 (turn left) | m − 2·m·sin(theta) | m |
 | ≤ 0 (turn right) | m | m − 2·m·sin(\|theta\|) |
 
-`theta = ±π/6` stops the inner track (pivots on it), and `theta = ±π/2` runs it backwards
+`theta = ±30°` stops the inner track (pivots on it), and `theta = ±90°` runs it backwards
 as fast as the outer one (spins on the spot). The action can't reverse; `env.step_tracks([left, right])` sends raw track speeds (−1..1) for
 calibration and manual control.
 
@@ -78,9 +92,9 @@ About `accel`:
 - Which way the chip faces is set by `RobotCalibration(imu_forward=...)`. Find it with
   `calibrate.py imu` (see Calibration below).
 
-**Action:** `Box(-1, 1, shape=(2,))` = `[left, right]` track speed. The sign is the
-direction, and ±1 is full PWM (`max_pwm`). Each step turns the action into the PWM the
-robot gets, per track:
+**Action:** `MultiDiscrete([7, 7])`, see [Action](#action) above. It gives a `[left, right]`
+track speed, where the sign is the direction and ±1 is full PWM (`max_pwm`). Each step
+turns that into the PWM the robot gets, per track:
 
 1. **Scale** to PWM (`min_pwm`…`max_pwm`).
 2. **Smoothing:** the robot gets an exponential average of the actions,
@@ -90,7 +104,7 @@ robot gets, per track:
    robot's hold timeout to stop it.
 3. **Deadzone**, on the smoothed PWM only: below `pwm_deadzone` (120) in magnitude it becomes
    0, so the robot never gets a PWM between 0 and 120, not even while ramping. It doesn't
-   remap: an action of 0.4 (PWM 102) never gets the track going, 0.5 (PWM 128) does. Slowing
+   remap: a track speed of 0.4 (PWM 102) never gets the track going, 0.5 (PWM 128) does. Slowing
    from 200 to 100 passes through 150 and 125 before the track stops. Stopping is quick
    too: from below about PWM 240, the first step after a stop already sends 0.
 4. **Safety layer**, if on: it judges this PWM, the one the robot would really get, and may
@@ -294,10 +308,11 @@ tkinter, which ships with Python. On Debian/Ubuntu: `sudo apt install python3-tk
 
 **`--policy`: drive like the RL policy.** The joystick only covers its top half, and the
 knob goes through `env.step` as the policy's `[magnitude, theta]` action, exactly what an
-agent sends. Magnitude is the knob's distance from the centre (scaled by *Max speed*). Theta
-is its angle in radians: straight up = 0, fully left = +π/2 (spin left on the spot), fully
-right = −π/2. So you can't reverse, just as a policy can't. The side levers only show the
-track speeds the env makes of the action, and the readout shows `magnitude` and `theta`.
+agent sends: each snaps to the nearest of its 7 levels, the magnitude never above *Max speed*. Magnitude is the knob's distance from the centre (scaled by *Max speed*). Theta
+is its angle: straight up = 0, fully left = +90° (spin left on the spot), fully
+right = −90°. So you can't reverse, just as a policy can't. The side levers only show the
+track speeds the env makes of the action, and the readout shows the two indices with their
+`magnitude` and `theta`.
 
 ## Frozen feature extractors
 
