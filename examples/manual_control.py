@@ -13,10 +13,8 @@ tracks, a side lever its own track. Tick "Hold levers" to make them stay where y
 them, e.g. to drive tank-style with the two side levers. The STOP button or Space always
 stops; Esc, closing the window or Ctrl+C in the terminal stops the robot and quits.
 
-The env turns the levers into PWM like any agent's actions: the robot gets a smoothed
-version of the levers (``--smoothing``), so a lever flicked to full speed ramps up over a
-few steps, and a smoothed PWM below 120 is sent as 0 (``--pwm-deadzone``). The side
-levers' labels show the PWM the robot actually got in the latest step.
+The env turns the levers into PWM like any agent's actions: a PWM below 120 is sent as 0
+(``--pwm-deadzone``). The side levers' labels show the PWM the robot actually got in the latest step.
 
 The env's safety layer is always on, with recovery. When it trips
 (a stall, a turn that doesn't happen, an obstacle ahead) the env backs out by itself: it
@@ -56,6 +54,7 @@ import gc
 import logging
 import math
 import signal
+import textwrap
 import threading
 import time
 import tkinter as tk
@@ -133,6 +132,12 @@ class StepResult:
     stamp: float = field(default_factory=time.monotonic)  # when the step finished
 
 
+def _two_lines(text: str) -> str:
+    """Wraps the flags under each other; always two lines, so the window keeps its height."""
+    lines = textwrap.wrap(text, 65)[:2]
+    return ("\n" + " " * 11).join(lines + [""] * (2 - len(lines)))
+
+
 def format_readout(r: StepResult, policy: bool = False) -> str:
     o, i = r.obs, r.info
     if policy:
@@ -168,8 +173,8 @@ def format_readout(r: StepResult, policy: bool = False) -> str:
          if policy else
          f"action     left {r.action[0]:+.2f}   right {r.action[1]:+.2f}   {r.rate:.1f} steps/s"),
         f"PWM        sent {pwm_l:+d} / {pwm_r:+d}   target {target_l:+d} / {target_r:+d}"
-        "   (sent = smoothed target)",
-        "flags      " + (", ".join(flags) if flags else "-"),
+        "   (target: before the deadzone)",
+        "flags      " + _two_lines(", ".join(flags) if flags else "-"),
     ])
 
 
@@ -1006,11 +1011,13 @@ class ManualControlApp:
         self._camera_item = self.camera_canvas.create_image(w // 2, h // 2)
         self._camera_wait = self.camera_canvas.create_text(w // 2, h // 2, fill="#bbbbbb",
                                                            text="waiting for the camera...")
+        # width=1 + "we": these texts fill the feed's width but never set it. Otherwise the
+        # whole window would resize with every digit that comes and goes.
         self.rates_text = tk.StringVar(value="measuring...")
-        ttk.Label(left, textvariable=self.rates_text).grid(row=2, column=0, sticky="w", pady=(0, 6))
+        ttk.Label(left, textvariable=self.rates_text, width=1).grid(row=2, column=0, sticky="we", pady=(0, 6))
         self.readout = tk.StringVar(value="waiting for the first observation...")
-        ttk.Label(left, textvariable=self.readout, font="TkFixedFont", justify="left").grid(
-            row=3, column=0, sticky="w")
+        ttk.Label(left, textvariable=self.readout, font="TkFixedFont", justify="left", width=1).grid(
+            row=3, column=0, sticky="we")
 
         # Right: the agent's image and the controls.
         right = ttk.Frame(main)
@@ -1074,7 +1081,7 @@ class ManualControlApp:
             row=6, column=0, columnspan=2, sticky="w", pady=(10, 0))
 
         self.status = tk.StringVar(value="starting...")
-        self.status_label = ttk.Label(root, textvariable=self.status, anchor="w", padding=(10, 3),
+        self.status_label = ttk.Label(root, textvariable=self.status, anchor="w", padding=(10, 3), width=1,
                                       relief="sunken")
         self.status_label.grid(row=1, column=0, sticky="we")
 
@@ -1282,10 +1289,7 @@ def main() -> None:
     parser.add_argument("--action-duration", type=float, default=0.1,
                         help="seconds per env step before the robot reports back (default 0.1)")
     parser.add_argument("--pwm-deadzone", type=int, default=None,
-                        help="smoothed track PWM below this is sent as 0 (env default 120; 0 = off)")
-    parser.add_argument("--smoothing", type=float, default=None,
-                        help="action smoothing, 0 <= x < 1: weight of the previous PWM each step "
-                             "(env default 0.5; 0 = off)")
+                        help="track PWM below this is sent as 0 (env default 120; 0 = off)")
     parser.add_argument("--policy", action="store_true",
                         help="drive with the RL policy's action: a top-half joystick sends "
                              "one of 7 speeds x 7 angles through env.step (forward only)")
@@ -1305,8 +1309,6 @@ def main() -> None:
                   "min_pwm": args.min_pwm}
     if args.pwm_deadzone is not None:
         env_kwargs["pwm_deadzone"] = args.pwm_deadzone
-    if args.smoothing is not None:
-        env_kwargs["action_smoothing"] = args.smoothing
     app_kwargs = {"max_speed": max_speed, "show_plots": not args.no_plots,
                   "plot_seconds": max(args.plot_seconds, 1.0), "policy": args.policy}
     with contextlib.ExitStack() as stack:

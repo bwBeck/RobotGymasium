@@ -77,7 +77,7 @@ def imu_rotation(calibration: RobotCalibration) -> np.ndarray:
 
 
 # The action picks one entry from each: the speed, and the steering angle [rad] (+ = left).
-MAGNITUDES = np.array([0.0, 0.5, 0.75, 1.  ])  # 0, 1/6, ... 1
+MAGNITUDES = np.array([0.0,0.4, 0.5,0.6  ])  # 0, 1/6, ... 1
 THETAS = np.linspace(-math.pi / 2, math.pi / 2, 5)  # -90, -60, ... +90 degrees; index 3 = straight
 
 
@@ -124,12 +124,8 @@ class RoboGym(gym.Env):
     Each step turns the track speeds into the PWM the robot gets, per track:
 
     1. scale to PWM (``min_pwm``..``max_pwm``);
-    2. smooth: ``s = action_smoothing * s + (1 - action_smoothing) * pwm``, so the robot
-       gets a smoothed version of the actions (``s`` restarts from 0 after a reset, a
-       safety stop, or a pause long enough for the robot's hold timeout to stop it);
-    3. round ``s``; below ``pwm_deadzone`` (120) -> 0. Only the smoothed PWM goes through
-       the deadzone, so the robot never gets a PWM between 0 and it, also while ramping;
-    4. the safety layer, if on, judges this PWM and may replace it with 0.
+    2. below ``pwm_deadzone`` (120) -> 0, so the robot never gets a PWM between 0 and it;
+    3. the safety layer, if on, judges this PWM and may replace it with 0.
 
     ``info["pwm"]`` is the PWM the robot received, ``info["pwm_target"]`` the result of 1.
 
@@ -171,8 +167,7 @@ class RoboGym(gym.Env):
         action_duration: float = 0.1,
         max_pwm: int = 255,
         min_pwm: int = 0,
-        pwm_deadzone: int = 120,
-        action_smoothing: float = 0.5,
+        pwm_deadzone: int = 50,
         hold_timeout: float = 0.5,
         max_distance: float = 4.0,
         reset_settle_time: float = 0.5,
@@ -203,12 +198,8 @@ class RoboGym(gym.Env):
             max_pwm: PWM for a track speed of +-1.
             min_pwm: PWM for the smallest non-zero track speed - set it near the motor
                 deadband so small actions still move the robot (0 = linear mapping).
-            pwm_deadzone: a smoothed track PWM whose magnitude is below this is sent as 0
-                (0 = off). It applies after the smoothing, not to the action itself. Unlike
-                ``min_pwm`` it doesn't remap: an action that settles below it stops that track.
-            action_smoothing: weight of the previous smoothed PWM in each step's
-                exponential average, 0 <= x < 1 (0 = off). At 0.5 a step change in the
-                action reaches the robot as 50 %, 75 %, 88 %, ... of it, one step each.
+            pwm_deadzone: a track PWM whose magnitude is below this is sent as 0 (0 = off).
+                Unlike ``min_pwm`` it doesn't remap: an action below it stops that track.
             hold_timeout: the robot stops if no command arrives within this many
                 seconds after it replied (safety net if the PC hangs or disconnects).
             max_distance: clip / no-echo value for the distance observation [m].
@@ -232,8 +223,6 @@ class RoboGym(gym.Env):
             raise ValueError("need 0 <= min_pwm <= max_pwm <= 255")
         if not 0 <= pwm_deadzone <= 255:
             raise ValueError("pwm_deadzone must be between 0 and 255")
-        if not 0.0 <= action_smoothing < 1.0:
-            raise ValueError("action_smoothing must be >= 0 and < 1 (1 would never move)")
         if not 0.05 <= hold_timeout <= 60.0:
             raise ValueError("hold_timeout must be between 0.05 and 60 s")
         if render_mode is not None and render_mode not in self.metadata["render_modes"]:
@@ -252,7 +241,6 @@ class RoboGym(gym.Env):
         self.max_pwm = int(max_pwm)
         self.min_pwm = int(min_pwm)
         self.pwm_deadzone = int(pwm_deadzone)
-        self.action_smoothing = float(action_smoothing)
         self.hold_timeout = float(hold_timeout)
         self.max_distance = float(max_distance)
         self.reset_settle_time = float(reset_settle_time)
@@ -296,7 +284,6 @@ class RoboGym(gym.Env):
         self._accel_rest: np.ndarray | None = None  # robot-frame reading at the last reset
         self._accel_v1_warned = False
         self._last_pwm = (0, 0)  # what the robot is running now: the safety checks' baseline
-        self._smoothed = np.zeros(2)  # the smoothed [left, right] PWM, before the output deadzone
         self._last_drive = (0, 0)  # the last non-zero PWM sent: recovery backs off against it
         self._turn_rate: float | None = None  # learned turn-in-place rate at recover_turn_pwm [rad/s]
 
@@ -314,7 +301,6 @@ class RoboGym(gym.Env):
         self.connect()
         self._request("A", [0, 0, 0], self.timeout)
         self._last_pwm = (0, 0)
-        self._smoothed[:] = 0.0
         self._last_drive = (0, 0)
         settle = float(options.get("settle_time", self.reset_settle_time))
         if settle > 0:
@@ -388,14 +374,12 @@ class RoboGym(gym.Env):
 
     def _step_tracks(self, tracks: np.ndarray, action: np.ndarray):
         a = tracks
-        target = self._tracks_to_pwm(a)  # the deadzone comes after the smoothing, in _smooth
-        left, right = self._smooth(target)
+        target = self._tracks_to_pwm(a)
+        left, right = self._deadzone(target)
         was_tripped = self.safety is not None and self.safety.tripped
         if self.safety is not None:  # judges what the robot would get: zero while latched,
             last = self._last_state  # forward refused near an obstacle
             left, right = self.safety.command((left, right), last.distance if last is not None else None)
-            if self.safety.tripped:
-                self._smoothed[:] = 0.0  # nothing moves: once cleared, ramp up from rest
 
         t_sent = time.monotonic()
         duration_ms = round(self.action_duration * 1000)
@@ -413,7 +397,6 @@ class RoboGym(gym.Env):
                 # Stop now: the robot would keep running this step's action until the next command.
                 self._request("A", [0, 0, 0], self.timeout)
                 self._last_pwm = (0, 0)
-                self._smoothed[:] = 0.0
             info["safety_trip"] = self.safety.trip
             info["safety_recovery"] = None
             if self.safety.tripped and not was_tripped and self.safety.config.recover:
@@ -545,7 +528,6 @@ class RoboGym(gym.Env):
                     pwm[0], seconds, turned, angle)
         self._last_pwm = (0, 0)
         self._last_drive = (0, 0)
-        self._smoothed[:] = 0.0
         self.safety.clear()
         return {"reverse": (pwm, seconds), "turn_target": angle, "turned": turned}
 
@@ -611,14 +593,6 @@ class RoboGym(gym.Env):
     def _deadzone(self, pwm) -> tuple[int, int]:
         """Each track's PWM, or 0 where its magnitude is below ``pwm_deadzone``."""
         return tuple(0 if abs(p) < self.pwm_deadzone else int(p) for p in pwm)
-
-    def _smooth(self, target: tuple[int, int]) -> tuple[int, int]:
-        """Advances the exponential average towards ``target``; returns the PWM to send."""
-        if self._prev_state is not None and time.monotonic() - self._prev_t > self.hold_timeout:
-            self._smoothed[:] = 0.0  # the robot's hold timeout stopped it meanwhile
-        k = self.action_smoothing
-        self._smoothed = k * self._smoothed + (1.0 - k) * np.asarray(target, dtype=float)
-        return self._deadzone(int(v) for v in np.round(self._smoothed))
 
     def _config_fields(self) -> list[int]:
         c = self.calibration

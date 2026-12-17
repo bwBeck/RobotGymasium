@@ -244,10 +244,9 @@ def test_normal_driving_does_not_trip(robot_env):
 
 
 def test_safety_judges_the_pwm_the_robot_gets_not_the_action():
-    # 0.05 m from the wall, facing it. Deadzone 120 and smoothing 0.5, as the env defaults.
+    # 0.05 m from the wall, facing it. Deadzone 120, as the env default.
     with FakeRobotServer(robot=SimRobot(start=(2.86, 1.5, 0.0))) as fake:
-        env = RoboGym(**{**fake.env_kwargs(), **FAST, "camera": "none",
-                         "pwm_deadzone": 120, "action_smoothing": 0.5})
+        env = RoboGym(**{**fake.env_kwargs(), **FAST, "camera": "none", "pwm_deadzone": 120})
         env.safety.config.recover = False
         try:
             env.reset()
@@ -257,23 +256,23 @@ def test_safety_judges_the_pwm_the_robot_gets_not_the_action():
             env.safety.check = lambda prev, pwm, obs, info: seen.append(("check", prev, pwm)) or check(
                 prev, pwm, obs, info)
 
-            # Forward into the wall, but the smoothed PWM (76, then 115) is still in the
-            # deadzone: the robot gets nothing, so there's nothing to refuse yet.
+            # Forward into the wall, but the PWM is in the deadzone: the robot gets nothing,
+            # so there's nothing to refuse.
             for _ in range(2):
-                _, _, _, _, info = env.step_tracks([0.6, 0.6])
-                assert info["pwm"] == (0, 0) and info["pwm_target"] == (153, 153)
+                _, _, _, _, info = env.step_tracks([0.4, 0.4])
+                assert info["pwm"] == (0, 0) and info["pwm_target"] == (102, 102)
                 assert info["safety_trip"] is None
             assert seen == [("command", (0, 0)), ("check", (0, 0), (0, 0))] * 2
-            # Smoothed 134: now the robot would drive forward into the wall. Refused.
+            # 153: now the robot would drive forward into the wall. Refused.
             _, _, _, _, info = env.step_tracks([0.6, 0.6])
-            assert seen[-2:] == [("command", (134, 134)), ("check", (0, 0), (0, 0))]  # 0 was sent
+            assert seen[-2:] == [("command", (153, 153)), ("check", (0, 0), (0, 0))]  # 0 was sent
             assert info["pwm"] == (0, 0) and "refused" in info["safety_trip"].message
             assert fake.robot.cmd == [0, 0]
 
-            env.safety.clear()  # the smoothing restarted at the trip: backing off ramps from rest
+            env.safety.clear()
             _, _, _, _, info = env.step_tracks([-1.0, -1.0])
-            assert info["pwm"] == (-128, -128) and info["safety_trip"] is None
-            assert seen[-2:] == [("command", (-128, -128)), ("check", (0, 0), (-128, -128))]
+            assert info["pwm"] == (-255, -255) and info["safety_trip"] is None
+            assert seen[-2:] == [("command", (-255, -255)), ("check", (0, 0), (-255, -255))]
         finally:
             env.close()
 

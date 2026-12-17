@@ -380,26 +380,22 @@ def test_safety_latch_goes_red_holds_the_robot_and_clears(root, safe_app_and_rob
     assert not latch.latched
 
 
-def test_env_defaults_deadzone_and_smooth_the_levers(root):
-    # The env's own defaults: smoothing 0.5, then smoothed PWM below 120 -> 0.
-    with _running_app(root, pwm_deadzone=120, action_smoothing=0.5) as (app, robot):
-        app.joystick.set(0.0, 1.0)  # from rest, 204 on both tracks: ramps up instead of jumping
+def test_env_default_deadzone_cuts_the_levers(root):
+    with _running_app(root, pwm_deadzone=120) as (app, robot):  # the env's own default
+        app.joystick.set(0.0, 1.0)
         assert _pump(root, until=lambda: robot.cmd == [204, 204])
         assert _pump(root, until=lambda: _labels(app) == ("+204", "+204"))
-        sent = [row[1] for row in app.shared.history()]
-        start = sent.index(next(p for p in sent if p != 0))
-        ramp = sent[start:sent.index(204.0)]
-        # 102 (in the deadzone: sent as 0), then 153, 178, 191, ... towards 204
-        assert ramp[:3] == [153.0, 178.0, 191.0] and ramp == sorted(ramp)
+        # Straight from 0 to 204: no steps in between.
+        assert {row[1] for row in app.shared.history()} == {0.0, 204.0}
         app.stop_robot()
         assert _pump(root, until=lambda: robot.cmd == [0, 0])
 
-        app.left_lever.set(0.5)  # 0.5 * 0.8 * 255 = 102: smoothed, it settles inside the deadzone
+        app.left_lever.set(0.5)  # 0.5 * 0.8 * 255 = 102: inside the deadzone
         assert _pump(root, until=lambda: "target +102 / +0" in app.readout.get())
         count = app.steps_shown
         assert _pump(root, until=lambda: app.steps_shown >= count + 4)
         assert robot.cmd == [0, 0] and _labels(app) == ("+0", "+0")
-        assert "sent +0 / +0   target +102 / +0" in app.readout.get()  # smoothed, then cut
+        assert "sent +0 / +0   target +102 / +0" in app.readout.get()
         app.stop_robot()
 
 
@@ -480,6 +476,23 @@ def test_safety_recovery_backs_out_centres_the_levers_and_rearms(root):
         app.joystick.set(0.0, -1.0)  # drives again without pressing Clear
         assert _pump(root, until=lambda: robot.cmd == [-204, -204])
         app.stop_robot()
+
+
+def test_the_window_keeps_its_size_whatever_the_texts_say(root, app_and_robot):
+    app, _ = app_and_robot
+    root.update()
+    size = root.winfo_reqwidth(), root.winfo_reqheight()
+    result = app.shared.latest()
+    for pwm in ((0, 0), (-204, -204)):  # more digits
+        info = {**result.info, "pwm": pwm, "pwm_target": pwm, "imu_ok": pwm == (0, 0),
+                "watchdog_stopped": True, "robot_rebooted": True, "distance_valid": False,
+                "image_stale": True, "battery_v": 6.5}
+        app.readout.set(mc.format_readout(mc.StepResult(result.obs, info, result.action, 1, 5.0)))
+        app.rates_text.set("stream 10.0 fps, " * 10)
+        app.status.set("cannot reach the robot " * 20)
+        root.update_idletasks()
+        assert (root.winfo_reqwidth(), root.winfo_reqheight()) == size
+        assert "LOW BATTERY" in app.readout.get()
 
 
 def test_resolution_button_switches_the_stream_and_measures_it(root, app_and_robot, monkeypatch):
