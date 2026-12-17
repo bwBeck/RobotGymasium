@@ -28,6 +28,12 @@ logger = logging.getLogger("robotgym")
 
 _BILINEAR = getattr(Image, "Resampling", Image).BILINEAR
 
+# ESP32 frame size index -> (width, height), as in ELEGOO's firmware build.
+FRAMESIZES = {
+    0: (160, 120), 1: (128, 160), 2: (176, 144), 3: (240, 176), 4: (320, 240), 5: (400, 296),
+    6: (640, 480), 7: (800, 600), 8: (1024, 768), 9: (1280, 1024), 10: (1600, 1200),
+}
+
 
 class Frame(NamedTuple):
     jpeg: bytes
@@ -112,6 +118,7 @@ class StreamCamera:
         self.last_error: BaseException | None = None
         self._cond = threading.Condition()
         self._frame: Frame | None = None
+        self._bytes = 0
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -139,6 +146,11 @@ class StreamCamera:
                 self._cond.wait(remaining)
             return self._frame
 
+    def received(self) -> tuple[int, int]:
+        """(frames, JPEG bytes) received so far: differences over time give the stream's rate."""
+        with self._cond:
+            return (self._frame.index if self._frame is not None else 0), self._bytes
+
     def _run(self) -> None:
         index = 0
         while not self._stop.is_set():
@@ -150,6 +162,7 @@ class StreamCamera:
                         index += 1
                         with self._cond:
                             self._frame = Frame(jpeg, time.monotonic(), index)
+                            self._bytes += len(jpeg)
                             self._cond.notify_all()
                         if self._stop.is_set():
                             return

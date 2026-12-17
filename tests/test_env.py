@@ -213,6 +213,26 @@ def test_snapshot_camera_mode(fake, make_env):
     assert "/control?var=face_detect&val=0" in fake.camera.requests
 
 
+def test_camera_resolution_changes_while_streaming(fake, make_env, monkeypatch):
+    env = make_env(render_mode="rgb_array")
+    assert env.camera_received() is None  # no stream yet
+    env.reset()
+    frames, size = env.camera_received()
+    assert frames >= 1 and size > 1000
+    assert env.set_camera_framesize(6)
+    deadline = time.monotonic() + 5.0
+    while env.render().shape != (480, 640, 3):
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+    assert env.step([0, 0])[0]["image"].shape == (120, 160, 3)  # the observation keeps its size
+    later_frames, later_size = env.camera_received()
+    assert later_frames > frames and later_size > size
+    with pytest.raises(ValueError):
+        env.set_camera_framesize(11)
+    monkeypatch.setattr(fake.camera, "_control", lambda *_: False)  # the ESP32 refuses
+    assert not env.set_camera_framesize(7) and env.camera_framesize == 6
+
+
 def test_camera_none_drops_the_image_key(make_env):
     env = make_env(camera="none")
     obs, _ = env.reset()

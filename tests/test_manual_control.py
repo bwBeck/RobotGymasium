@@ -84,6 +84,20 @@ def test_policy_action_snaps_to_the_grid_below_the_max_speed():
     assert list(mc.policy_action(1.0, 0.0, 0.6)) == [3, 3]  # 2/3 is nearer, but above the limit
 
 
+def test_link_rates_cover_one_resolution():
+    rates = mc.LinkRates()
+    t = time.monotonic()
+    for i in range(151):  # 15 s at 20 fps of 10 kB and 5 steps/s; only the last 10 s count
+        rates.sample(t + i * 0.1, 2 * i, 20_000 * i, i // 2)
+        rates.add_latency(t + i * 0.1, 0.05 if i < 150 else 0.15)
+    text = rates.text()
+    assert "stream 20.0 fps, 200 kB/s, 10.0 kB/frame | env 5.0 steps/s" in text and "(max 150)" in text
+    rates.restart()
+    assert rates.text() is None
+    rates.sample(time.monotonic(), 400, 1, 1)  # still settling
+    assert not rates._samples
+
+
 def _pump(root, seconds=None, until=None, timeout=10.0):
     deadline = time.monotonic() + (seconds if seconds is not None else timeout)
     while time.monotonic() < deadline:
@@ -466,6 +480,21 @@ def test_safety_recovery_backs_out_centres_the_levers_and_rearms(root):
         app.joystick.set(0.0, -1.0)  # drives again without pressing Clear
         assert _pump(root, until=lambda: robot.cmd == [-204, -204])
         app.stop_robot()
+
+
+def test_resolution_button_switches_the_stream_and_measures_it(root, app_and_robot, monkeypatch):
+    app, _ = app_and_robot
+    assert app.resolution_text.get() == "Resolution: 320x240"
+    assert _pump(root, until=lambda: "fps" in app.rates_text.get() and "latency" in app.rates_text.get())
+    app.resolution_button.nametowidget(app.resolution_button["menu"]).invoke(6)
+    assert "switching to 640x480" in app.resolution_text.get()
+    assert _pump(root, until=lambda: app.resolution_text.get() == "Resolution: 640x480")
+    assert _pump(root, until=lambda: "640x480" in app.camera_title.get())
+    assert _pump(root, until=lambda: "fps" in app.rates_text.get())  # measured again from scratch
+
+    monkeypatch.setattr(app.env, "set_camera_framesize", lambda index: False)
+    app.set_resolution(10)
+    assert _pump(root, until=lambda: app.resolution_text.get() == "Resolution: 640x480 (change failed)")
 
 
 def test_policy_mode_sends_the_policys_action(root):

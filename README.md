@@ -252,8 +252,16 @@ keep it still for ~2 seconds after switching it on.
 
 `examples/manual_control.py` drives the robot through the gym env from a window:
 
-* **Live camera feed** at the camera's full rate (~20 fps), plus the **image the agent
+* **Live camera feed**, plus the **image the agent
   gets** in its observation, and every value of the latest observation and `info`.
+* **The *Resolution* button** switches the camera's streaming resolution while it runs
+  (160×120 to 1600×1200), to see what it costs on the WiFi link. The line under the feed shows
+  the last 10 s at that resolution, and the terminal gets the same line when you switch or quit:
+  * *stream*: the frames and bytes that really arrived, not how often the window repaints;
+  * *steps/s*: the env's step rate. A step also waits up to 0.3 s for a frame newer than its
+    action, so a slow stream lowers this even if the robot answers just as fast;
+  * *latency*: the robot's reply time beyond `action_duration`, without that wait. This is the
+    one that shows the stream slowing down the robot's own messages.
 * **Three levers** set the same `[left, right]` action:
   * **the joystick**: up/down for forward/reverse, left/right to turn, so one drag
     controls both tracks;
@@ -363,7 +371,7 @@ improves `motor_turns`.
 | `hold_timeout` | 0.5 | robot stops if no command arrives this long after its reply |
 | `camera` | `"stream"` | `"snapshot"` fetches `/capture` per step (slower, no background traffic); `"none"` drops the image |
 | `image_shape` | (120, 160) | observation image size (height, width) |
-| `camera_framesize` | 4 | ESP32 resolution index: 4 = 320×240 on ELEGOO's firmware; `None` leaves it alone |
+| `camera_framesize` | 4 | ESP32 resolution index: 4 = 320×240 on ELEGOO's firmware; `None` leaves it alone. `env.set_camera_framesize(i)` changes it while running; `robotgym.camera.FRAMESIZES` lists all 11 |
 | `min_pwm` | 0 | PWM for the smallest non-zero action. Set it near the deadband so small actions still move the robot |
 | `pwm_deadzone` | 120 | smoothed track PWM below this is sent as 0 (0 = off) |
 | `action_smoothing` | 0.5 | weight of the previous PWM in the per-step exponential average, 0 ≤ x < 1 (0 = off) |

@@ -40,6 +40,11 @@ up = 0, fully left = +90 degrees (spin left on the spot), fully right = -90. Eac
 the nearest of the action's 7 levels, the magnitude never above the max speed. The robot can't reverse, just as a policy can't. The side levers only show the
 track speeds the env makes of that action.
 
+The "Resolution" button above the camera feed changes the camera's streaming resolution. The
+line under the feed shows what that does to the WiFi link: the stream's frame rate and
+data rate, and the env's step rate and latency, over the last 10 s at that resolution. Each
+resolution's result is also printed in the terminal when you switch away from it or quit.
+
 Needs tkinter, which comes with Python (Debian/Ubuntu: sudo apt install python3-tk).
 """
 
@@ -62,6 +67,7 @@ import numpy as np
 from PIL import Image
 
 from robotgym import RoboGym, RobotConnectionError, SafetyConfig, SafetyTrip
+from robotgym.camera import FRAMESIZES
 from robotgym.env import MAGNITUDES
 from robotgym.fake_robot import FakeRobotServer
 
@@ -73,6 +79,8 @@ UI_PERIOD_MS = 40  # window refresh, ~25 fps
 UI_STALE_S = 1.0  # the env thread stops the robot if the window stops refreshing
 RETRY_S = 2.0  # wait between connection attempts
 RECOVERED_SHOW_S = 4.0  # how long the latch panel reports a safety recovery
+RATE_WINDOW_S = 10.0  # the link rates cover this long...
+RATE_SETTLE_S = 1.0  # ...starting this long after a resolution change (old frames drain)
 _BILINEAR = getattr(Image, "Resampling", Image).BILINEAR
 
 
@@ -163,6 +171,52 @@ def format_readout(r: StepResult, policy: bool = False) -> str:
         "   (sent = smoothed target)",
         "flags      " + (", ".join(flags) if flags else "-"),
     ])
+
+
+def framesize_label(index: int | None) -> str:
+    return "%dx%d" % FRAMESIZES[index] if index in FRAMESIZES else "camera default"
+
+
+class LinkRates:
+    """Camera stream and env step rates over the last ``RATE_WINDOW_S``. ``restart()`` on a
+    resolution change, so that a result only covers one resolution."""
+
+    def __init__(self):
+        self.restart(settle=0.0)
+
+    def restart(self, settle: float = RATE_SETTLE_S) -> None:
+        self._from = time.monotonic() + settle
+        self._samples: deque[tuple[float, int, int, int]] = deque()  # (time, frames, bytes, steps)
+        self._latencies: deque[tuple[float, float]] = deque()
+
+    def sample(self, now: float, frames: int, size: int, steps: int) -> None:
+        """Running totals at ``now``: frames and bytes received, env steps done."""
+        if now < self._from:
+            return
+        if self._samples and frames < self._samples[-1][1]:  # the stream was reopened
+            self.restart(settle=0.0)
+        self._samples.append((now, frames, size, steps))
+        for values in (self._samples, self._latencies):
+            while values and now - values[0][0] > RATE_WINDOW_S:
+                values.popleft()
+
+    def add_latency(self, now: float, latency: float) -> None:
+        if now >= self._from:
+            self._latencies.append((now, latency))
+
+    def text(self) -> str | None:
+        """The rates, or None until there is a second of data."""
+        if not self._samples or self._samples[-1][0] - self._samples[0][0] < 1.0:
+            return None
+        (t0, frames0, size0, steps0), (t1, frames1, size1, steps1) = self._samples[0], self._samples[-1]
+        seconds, frames, size = t1 - t0, frames1 - frames0, size1 - size0
+        text = (f"stream {frames / seconds:.1f} fps, {size / seconds / 1000:.0f} kB/s, "
+                f"{size / frames / 1000 if frames else 0.0:.1f} kB/frame | "
+                f"env {(steps1 - steps0) / seconds:.1f} steps/s")
+        if self._latencies:
+            values = [latency * 1000 for _, latency in self._latencies]
+            text += f", latency {sum(values) / len(values):.0f} ms (max {max(values):.0f})"
+        return text
 
 
 class Shared:
@@ -824,8 +878,9 @@ class ManualControlApp:
         self.steps_shown = 0
         self.camera_frames = 0
         self._camera_probe: np.ndarray | None = None
-        self._camera_fps = 0.0
-        self._camera_t: float | None = None
+        self.rates = LinkRates()
+        self._framesize_change: threading.Thread | None = None  # running, or done but not shown yet
+        self._framesize_ok = False  # that change's outcome
         self._camera_photo: tk.PhotoImage | None = None
         self._obs_photo: tk.PhotoImage | None = None
         self._command = (0.0, 0.0)  # [left, right], -1..1: what all three levers show
@@ -906,6 +961,8 @@ class ManualControlApp:
         if self.closing:
             return
         self.closing = True  # stops _tick, so nothing renders while the env closes
+        if self._framesize_change is None:
+            self._log_rates()
         self.shared.set_command(0.0, 0.0)
         self.status.set("stopping the robot...")
         self.root.update_idletasks()
@@ -934,15 +991,26 @@ class ManualControlApp:
         left.grid(row=0, column=0, sticky="n", padx=(0, 14))
         self.camera_title = tk.StringVar(value="Camera (live)")
         ttk.Label(left, textvariable=self.camera_title, font=bold).grid(row=0, column=0, sticky="w")
+        self.resolution_text = tk.StringVar(value=f"Resolution: {framesize_label(self.env.camera_framesize)}")
+        self.resolution_button = ttk.Menubutton(left, textvariable=self.resolution_text, takefocus=False)
+        menu = tk.Menu(self.resolution_button, tearoff=False)
+        for index in FRAMESIZES:
+            menu.add_command(label=framesize_label(index),
+                             command=lambda index=index: self.set_resolution(index))
+        menu.bind("<space>", self._stop_from_menu)  # an open menu has the keyboard
+        self.resolution_button["menu"] = menu
+        self.resolution_button.grid(row=0, column=0, sticky="e")
         w, h = CAMERA_BOX
         self.camera_canvas = tk.Canvas(left, width=w, height=h, bg="black", highlightthickness=0)
         self.camera_canvas.grid(row=1, column=0, pady=(4, 8))
         self._camera_item = self.camera_canvas.create_image(w // 2, h // 2)
         self._camera_wait = self.camera_canvas.create_text(w // 2, h // 2, fill="#bbbbbb",
                                                            text="waiting for the camera...")
+        self.rates_text = tk.StringVar(value="measuring...")
+        ttk.Label(left, textvariable=self.rates_text).grid(row=2, column=0, sticky="w", pady=(0, 6))
         self.readout = tk.StringVar(value="waiting for the first observation...")
         ttk.Label(left, textvariable=self.readout, font="TkFixedFont", justify="left").grid(
-            row=2, column=0, sticky="w")
+            row=3, column=0, sticky="w")
 
         # Right: the agent's image and the controls.
         right = ttk.Frame(main)
@@ -1080,6 +1148,7 @@ class ManualControlApp:
                 self.steps_shown = result.count
                 self._show_observation(result)
                 self._plots_dirty = True
+            self._refresh_rates()
             self._refresh_safety()
             now = time.monotonic()
             # Redraw on new data, and once a second anyway so the time axis keeps rolling.
@@ -1097,6 +1166,45 @@ class ManualControlApp:
         self.status.set(text)
         self.status_label.configure(foreground="#b3261e" if error else "")
         self.root.after(UI_PERIOD_MS, self._tick)
+
+    def set_resolution(self, index: int) -> None:
+        """Changes the camera's streaming resolution, in a thread: the ESP32 may take a while
+        to answer, and the window must keep refreshing or the robot stops."""
+        if self._framesize_change is not None:
+            return  # one at a time
+        self._log_rates()
+        self.resolution_text.set(f"Resolution: switching to {framesize_label(index)}...")
+        self.resolution_button.state(["disabled"])
+        self._framesize_ok = False
+
+        def change() -> None:
+            self._framesize_ok = self.env.set_camera_framesize(index)
+
+        self._framesize_change = threading.Thread(target=change, name="framesize", daemon=True)
+        self._framesize_change.start()
+
+    def _stop_from_menu(self, _event) -> str:
+        self.stop_robot()
+        return "break"  # Tk would also pick the highlighted entry
+
+    def _refresh_rates(self) -> None:
+        if self._framesize_change is not None:
+            if self._framesize_change.is_alive():
+                return
+            self._framesize_change = None
+            self.resolution_button.state(["!disabled"])
+            self.resolution_text.set(f"Resolution: {framesize_label(self.env.camera_framesize)}"
+                                     + ("" if self._framesize_ok else " (change failed)"))
+            self.rates.restart()
+        received = self.env.camera_received()
+        if received is not None:
+            self.rates.sample(time.monotonic(), *received, self.steps_shown)
+        self.rates_text.set(self.rates.text() or "measuring...")
+
+    def _log_rates(self) -> None:
+        text = self.rates.text()
+        if text is not None:
+            logger.info("%s: %s", framesize_label(self.env.camera_framesize), text)
 
     def _refresh_safety(self) -> None:
         if self.env.safety is None:
@@ -1145,12 +1253,7 @@ class ManualControlApp:
         self.camera_canvas.itemconfigure(self._camera_item, image=self._camera_photo)
         self.camera_canvas.itemconfigure(self._camera_wait, state="hidden")
         self.camera_frames += 1
-        now = time.monotonic()
-        if self._camera_t is not None:
-            fps = 1.0 / max(now - self._camera_t, 1e-6)
-            self._camera_fps = fps if self._camera_fps == 0.0 else 0.9 * self._camera_fps + 0.1 * fps
-            self.camera_title.set(f"Camera (live, {self._camera_fps:.0f} fps)")
-        self._camera_t = now
+        self.camera_title.set(f"Camera (live, {w}x{h})")
 
     def _show_observation(self, result: StepResult) -> None:
         image = result.obs.get("image")
@@ -1160,6 +1263,8 @@ class ManualControlApp:
             self.obs_canvas.itemconfigure(self._obs_item, image=self._obs_photo)
         self.readout.set(format_readout(result, policy=self.policy))
         info = result.info
+        if "latency" in info:  # resets have none
+            self.rates.add_latency(result.stamp, info["latency"])
         # A trip's step drove, but the env stopped the robot right after: it's getting 0 now.
         tripped = info.get("safety_trip") is not None
         self._received = (0, 0) if tripped else tuple(info.get("pwm", (0, 0)))  # resets send none

@@ -13,7 +13,7 @@ import gymnasium as gym
 import numpy as np
 from gymnasium import spaces
 
-from .camera import Frame, SnapshotCamera, StreamCamera, decode_jpeg, esp32_set
+from .camera import FRAMESIZES, Frame, SnapshotCamera, StreamCamera, decode_jpeg, esp32_set
 from .link import ProtocolError, RobotLink, SerialTransport, TcpTransport
 from .protocol import RobotState, relative_pose, u32_diff
 from .safety import SafetyConfig, SafetyLayer
@@ -493,6 +493,25 @@ class RoboGym(gym.Env):
                     raise
         if link_error is not None:
             raise link_error
+
+    def set_camera_framesize(self, index: int) -> bool:
+        """Switches the camera to another resolution (``camera.FRAMESIZES``) while it runs.
+
+        Returns False, keeping the old setting, if the ESP32 didn't take it. A reconnect
+        keeps the new one. Blocks for one HTTP request (2 s at most); any thread may call it.
+        """
+        if index not in FRAMESIZES:
+            raise ValueError(f"framesize must be one of {sorted(FRAMESIZES)}, not {index!r}")
+        if not esp32_set(self.host, self.http_port, "framesize", index):
+            return False
+        self.camera_framesize = index
+        return True
+
+    def camera_received(self) -> tuple[int, int] | None:
+        """(frames, JPEG bytes) the camera stream has delivered since it was opened, or None
+        without a stream. Any thread may call it."""
+        camera = self._camera
+        return camera.received() if isinstance(camera, StreamCamera) else None
 
     @property
     def last_state(self) -> RobotState | None:

@@ -40,14 +40,10 @@ from urllib.parse import parse_qs, urlparse
 import numpy as np
 from PIL import Image
 
+from .camera import FRAMESIZES
 from .env import STANDARD_GRAVITY, RobotCalibration, imu_rotation
 from .protocol import FLAG_BOOT, FLAG_IMU_OK, FLAG_NO_ECHO, FLAG_WATCHDOG, PROTOCOL_VERSION, FrameParser
 
-# ESP32 frame size index -> (width, height), as in ELEGOO's firmware build.
-FRAMESIZES = {
-    0: (160, 120), 1: (128, 160), 2: (176, 144), 3: (240, 176), 4: (320, 240), 5: (400, 296),
-    6: (640, 480), 7: (800, 600), 8: (1024, 768), 9: (1280, 1024), 10: (1600, 1200),
-}
 BOUNDARY = b"123456789000000000000987654321"
 
 
