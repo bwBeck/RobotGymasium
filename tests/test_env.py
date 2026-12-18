@@ -266,6 +266,35 @@ def test_pwm_deadzone_stops_tracks_below_it(fake, make_env):
     assert env.step_tracks([0.46, 1.0])[4]["pwm"] == (0, 255)  # 117 -> 0, one track at a time
 
 
+def test_steps_run_at_control_hz(make_env):
+    env = make_env(camera="none", control_hz=5, action_duration=0.0)
+    env.reset()
+    starts, request = [], env._request
+    env._request = lambda kind, *a: starts.append(time.monotonic()) or request(kind, *a)
+    for think in (0.0, 0.08, 0.0, 0.05, 0.02):  # the agent's time varies, the rate doesn't
+        assert env.step_tracks([0.0, 0.0])[4]["control_late"] == 0.0
+        time.sleep(think)
+    assert np.diff(starts) == pytest.approx([0.2] * 4, abs=0.03)
+
+    time.sleep(0.4)  # too slow: the next step is late, then the rate is kept from there
+    starts.clear()
+    late = [env.step_tracks([0.0, 0.0])[4]["control_late"] for _ in range(3)]
+    assert late[0] > 0.2 and late[1:] == [0.0, 0.0]
+    assert np.diff(starts) == pytest.approx([0.2] * 2, abs=0.03)
+    env.reset()
+    assert env.step_tracks([0.0, 0.0])[4]["control_late"] == 0.0  # a reset isn't lateness
+
+
+def test_control_hz_defaults_and_limits():
+    env = RoboGym(camera="none")
+    assert env.control_hz == 10.0 and env.action_duration == 0.0 and env.metadata["render_fps"] == 10
+    assert RoboGym(camera="none", control_hz=None).control_hz is None
+    for kwargs in ({"control_hz": 0}, {"control_hz": -1}, {"control_hz": 1}):  # 1 Hz: hold_timeout 0.5 s
+        with pytest.raises(ValueError):
+            RoboGym(camera="none", **kwargs)
+    RoboGym(camera="none", control_hz=1, hold_timeout=1.5)
+
+
 def test_a_new_action_reaches_the_robot_at_once(fake, make_env):
     env = make_env(camera="none", action_duration=0.0)
     env.reset()
@@ -341,7 +370,7 @@ def test_step_drives_the_tracks_from_magnitude_and_theta(make_env):
 def test_passes_the_gymnasium_env_checker(fake):
     # A physical robot can't give identical observations twice; the registered spec says
     # so (nondeterministic=True), which tells the checker to skip its determinism test.
-    env = gym.make("RoboGym-v0", action_duration=0.05, **fake.env_kwargs(), **FAST)
+    env = gym.make("RoboGym-v0", **fake.env_kwargs(), **FAST)
     try:
         assert env.spec.nondeterministic
         check_env(env.unwrapped, skip_render_check=True)

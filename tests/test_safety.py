@@ -277,6 +277,21 @@ def test_safety_judges_the_pwm_the_robot_gets_not_the_action():
             env.close()
 
 
+def test_obstacle_stop_works_at_the_default_step_rate():
+    with FakeRobotServer(robot=SimRobot(start=(1.9, 1.5, 0.0))) as fake:  # about 1 m of room
+        env = RoboGym(**{**fake.env_kwargs(), **FAST, "camera": "none", "control_hz": 10, "action_duration": 0.0})
+        env.safety.config.recover = False
+        try:
+            env.reset()
+            for _ in range(80):
+                _, _, _, _, info = env.step_tracks([0.6, 0.6])
+                if info["safety_trip"] is not None:
+                    break
+            assert info["safety_trip"].trigger == "obstacle" and fake.robot.cmd == [0, 0]
+        finally:
+            env.close()
+
+
 # ------------------------------------------------------------- recovery
 
 @pytest.mark.parametrize("last_drive, expected", [((150, 150), -175), ((200, 100), -175), ((150, -150), -175),

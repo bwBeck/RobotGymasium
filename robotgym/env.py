@@ -84,8 +84,8 @@ THETAS = np.linspace(-math.pi / 2, math.pi / 2, 5)  # -90, -60, ... +90 degrees;
 class RoboGym(gym.Env):
     """Gymnasium environment for the ELEGOO Conqueror robot tank.
 
-    ``step(action)`` turns the action into track speeds and sends them to the robot, which applies them for
-    ``action_duration`` seconds and then replies with its sensor packet. The camera
+    ``step(action)`` turns the action into track speeds and sends them to the robot, which applies
+    them and replies with its sensor packet after ``action_duration`` seconds. The camera
     frame comes straight from the ESP32 module. Observation (``spaces.Dict``):
 
     ===========  =========  ====================================================
@@ -133,6 +133,13 @@ class RoboGym(gym.Env):
     and ``terminated_fn(obs, info)`` (defaults: 0.0 and never). Bound episodes with
     ``gymnasium.wrappers.TimeLimit`` or ``gym.make("RoboGym-v0", max_episode_steps=N)``.
 
+    Steps run at a fixed rate, ``control_hz`` (10): ``step`` first waits for its slot on that
+    clock, then sends the action, so the agent's computing time comes out of the wait. A step
+    that comes too late for its slot goes out at once and restarts the clock from there;
+    ``info["control_late"]`` says by how many seconds (0.0 = on time). At 10 Hz most of an
+    action's effect shows in the *next* observation: the robot replies soon after the command
+    arrives, and the transfer takes most of the step.
+
     The robot keeps executing the last action after ``step`` returns, until the next
     command arrives or ``hold_timeout`` passes (then it stops by itself), so the deltas
     in an observation cover everything since the previous one, including the time the
@@ -164,7 +171,8 @@ class RoboGym(gym.Env):
         camera_port: int = 81,
         camera_framesize: int | None = 4,
         image_shape: tuple[int, int] = (120, 160),
-        action_duration: float = 0.1,
+        control_hz: float | None = 10.0,
+        action_duration: float = 0.0,
         max_pwm: int = 255,
         min_pwm: int = 0,
         pwm_deadzone: int = 50,
@@ -194,7 +202,12 @@ class RoboGym(gym.Env):
                 On ELEGOO's firmware 4 = 320x240 (QVGA), 7 = 800x600 (its default).
                 Frames are resized to ``image_shape`` either way.
             image_shape: (height, width) of the observation image.
-            action_duration: seconds each action runs before the robot reports back.
+            control_hz: steps per second, or None to step as fast as the robot answers. A
+                step needs ``action_duration`` + ~0.07-0.1 s for the link + the agent's own
+                time; if that doesn't fit, steps are late (``info["control_late"]``).
+            action_duration: seconds between the robot getting an action and measuring its
+                reply. Longer shows more of the action's effect in its own observation, but
+                makes the step longer. The robot drives on until the next command either way.
             max_pwm: PWM for a track speed of +-1.
             min_pwm: PWM for the smallest non-zero track speed - set it near the motor
                 deadband so small actions still move the robot (0 = linear mapping).
@@ -217,6 +230,8 @@ class RoboGym(gym.Env):
         """
         if camera not in ("stream", "snapshot", "none"):
             raise ValueError(f"camera must be 'stream', 'snapshot' or 'none', not {camera!r}")
+        if control_hz is not None and not 0.0 < control_hz <= 1000.0:
+            raise ValueError("control_hz must be above 0 and at most 1000, or None")
         if not 0.0 <= action_duration <= 10.0:
             raise ValueError("action_duration must be between 0 and 10 s")
         if not 0 <= min_pwm <= max_pwm <= 255:
@@ -225,6 +240,9 @@ class RoboGym(gym.Env):
             raise ValueError("pwm_deadzone must be between 0 and 255")
         if not 0.05 <= hold_timeout <= 60.0:
             raise ValueError("hold_timeout must be between 0.05 and 60 s")
+        if control_hz is not None and 1.0 / control_hz - action_duration > hold_timeout:
+            raise ValueError("hold_timeout is shorter than the wait between steps at this control_hz: "
+                             "the robot would stop in every step")
         if render_mode is not None and render_mode not in self.metadata["render_modes"]:
             raise ValueError(f"render_mode must be one of {self.metadata['render_modes']}")
 
@@ -237,6 +255,9 @@ class RoboGym(gym.Env):
         self.camera_port = camera_port
         self.camera_framesize = camera_framesize
         self.image_shape = (int(image_shape[0]), int(image_shape[1]))
+        self.control_hz = None if control_hz is None else float(control_hz)
+        if self.control_hz is not None:
+            self.metadata = {**self.metadata, "render_fps": max(1, round(self.control_hz))}
         self.action_duration = float(action_duration)
         self.max_pwm = int(max_pwm)
         self.min_pwm = int(min_pwm)
@@ -283,6 +304,7 @@ class RoboGym(gym.Env):
         self._window_open = False
         self._accel_rest: np.ndarray | None = None  # robot-frame reading at the last reset
         self._accel_v1_warned = False
+        self._next_step_at: float | None = None  # the next step's slot on the control_hz clock
         self._last_pwm = (0, 0)  # what the robot is running now: the safety checks' baseline
         self._last_drive = (0, 0)  # the last non-zero PWM sent: recovery backs off against it
         self._turn_rate: float | None = None  # learned turn-in-place rate at recover_turn_pwm [rad/s]
@@ -320,6 +342,7 @@ class RoboGym(gym.Env):
             info["safety_trip"] = self.safety.trip  # a reset doesn't clear the latch
             info["safety_recovery"] = None
         self._needs_reset = False
+        self._next_step_at = None  # the first step goes out at once
         if self.render_mode == "human":
             self.render()
         return obs, info
@@ -373,8 +396,8 @@ class RoboGym(gym.Env):
         return self._step_tracks(a, a)
 
     def _step_tracks(self, tracks: np.ndarray, action: np.ndarray):
-        a = tracks
-        target = self._tracks_to_pwm(a)
+        late = self._wait_for_slot()
+        target = self._tracks_to_pwm(tracks)
         left, right = self._deadzone(target)
         was_tripped = self.safety is not None and self.safety.tripped
         if self.safety is not None:  # judges what the robot would get: zero while latched,
@@ -389,6 +412,7 @@ class RoboGym(gym.Env):
             self._last_drive = (left, right)
         t_reply = time.monotonic()
         obs, info = self._observe(state, t_reply, image_newer_than=t_sent + self.action_duration)
+        info["control_late"] = late
         info["pwm"] = (left, right)
         info["pwm_target"] = target
         info["latency"] = max(0.0, t_reply - t_sent - self.action_duration)
@@ -407,6 +431,19 @@ class RoboGym(gym.Env):
         if self.render_mode == "human":
             self.render()
         return obs, reward, terminated, False, info
+
+    def _wait_for_slot(self) -> float:
+        """Sleeps until this step's slot on the ``control_hz`` clock; returns how late it is [s].
+        A late step restarts the clock, so the steps after it don't rush to catch up."""
+        if self.control_hz is None:
+            return 0.0
+        now, slot = time.monotonic(), self._next_step_at
+        if slot is None or now > slot:
+            self._next_step_at = now + 1.0 / self.control_hz
+            return 0.0 if slot is None else now - slot
+        time.sleep(slot - now)
+        self._next_step_at = slot + 1.0 / self.control_hz
+        return 0.0
 
     def render(self):
         """The newest full-size camera frame ("rgb_array"), or shows it in a window ("human").

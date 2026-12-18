@@ -28,7 +28,7 @@ button) plots the PWM sent to each track and the accelerometer over the last 20 
 scatters each accelerometer axis against the PWM and against the change in PWM since the
 previous step (ΔPWM), and the gyro's yaw rate against the left - right PWM difference
 (and their changes), one dot per env step. The env runs in a background thread that steps
-as fast as the robot answers (~5 Hz) with whatever the levers say, so the window never
+at the env's rate (``--control-hz``, 10 by default) with whatever the levers say, so the window never
 waits for the robot.
 
 ``--policy`` drives the way an RL policy does: the joystick only covers its top half,
@@ -1286,8 +1286,10 @@ def main() -> None:
     parser.add_argument("--min-pwm", type=int, default=0,
                         help="PWM for the smallest lever movement; ~40 (the motor deadband) makes "
                              "small movements drive instead of doing nothing")
-    parser.add_argument("--action-duration", type=float, default=0.1,
-                        help="seconds per env step before the robot reports back (default 0.1)")
+    parser.add_argument("--control-hz", type=float, default=None,
+                        help="env steps per second (env default 10; 0 = as fast as the robot answers)")
+    parser.add_argument("--action-duration", type=float, default=None,
+                        help="seconds an action runs before the robot measures its reply (env default 0)")
     parser.add_argument("--pwm-deadzone", type=int, default=None,
                         help="track PWM below this is sent as 0 (env default 120; 0 = off)")
     parser.add_argument("--policy", action="store_true",
@@ -1305,8 +1307,11 @@ def main() -> None:
     except tk.TclError as exc:
         parser.exit(1, f"cannot open a window: {exc}\n")
     max_speed = min(max(args.max_speed, 0.1), 1.0)
-    env_kwargs = {"render_mode": "rgb_array", "action_duration": args.action_duration,
-                  "min_pwm": args.min_pwm}
+    env_kwargs = {"render_mode": "rgb_array", "min_pwm": args.min_pwm}
+    if args.control_hz is not None:
+        env_kwargs["control_hz"] = args.control_hz or None
+    if args.action_duration is not None:
+        env_kwargs["action_duration"] = args.action_duration
     if args.pwm_deadzone is not None:
         env_kwargs["pwm_deadzone"] = args.pwm_deadzone
     app_kwargs = {"max_speed": max_speed, "show_plots": not args.no_plots,

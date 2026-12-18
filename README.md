@@ -117,19 +117,29 @@ layer on, `safety_trip`.
 
 ### What one step does
 
-1. `step(a)` turns `a` into PWM (deadzone, safety: see above) and sends
+1. `step(a)` waits for its slot on the `control_hz` clock (10 per second), so your agent's
+   computing time comes out of the wait. A late step goes out at once and restarts the clock;
+   `info["control_late"]` is how late it was in seconds (0.0 = on time).
+2. It turns `a` into PWM (deadzone, safety: see above) and sends
    `{A,seq,left,right,duration}` to the robot.
-2. The robot applies the speeds, waits `action_duration` (0.1 s by default), then sends
+3. The robot applies the speeds, waits `action_duration` (0 by default), then sends
    its sensor packet.
-3. The env takes the newest camera frame that arrived after the action finished,
+4. The env takes the newest camera frame that arrived after the action finished,
    computes the deltas and returns.
-4. The robot **keeps executing `a`** until the next command arrives. If no command
+5. The robot **keeps executing `a`** until the next command arrives. If no command
    arrives within `hold_timeout` (0.5 s) it stops by itself, so a crashed or paused
    training script never leaves the robot driving into a wall.
 
 The robot sends cumulative values (odometry, turns, its clock) and the env differences
 them. So each observation covers everything since the previous one, including time the
 agent spent thinking, and a lost packet can't silently drop motion.
+
+**At 10 Hz an action mostly shows up in the next observation.** The robot replies as soon as
+the command arrives, so that reply still describes the previous action. To see an action's
+effect in its own step, trade rate for it: `RoboGym(control_hz=5, action_duration=0.1)`. Use
+those settings too (`--control-hz 5 --action-duration 0.1`) when you read the ΔPWM plots in
+manual control or turn on the stall or no-turn check: both compare a step's PWM with the
+same step's motion.
 
 ### Safety layer
 
@@ -192,9 +202,10 @@ should land well above or below the band.
   lines at the top of `tick()` in the sketch with encoder counts. The sketch leaves D2,
   D4, D9 and A0–A2 unused, but the shield wires them to its button, RGB LED, IR receiver
   and line sensors.
-* **About 5 steps per second.** ELEGOO's ESP32 firmware links to the UNO at 9600 baud.
-  An action plus its reply is ~95 characters, about 100 ms on the wire, on top of
-  `action_duration`. With the defaults, a step takes ~0.19–0.22 s.
+* **About 10 steps per second at most.** ELEGOO's ESP32 firmware links to the UNO at 9600 baud.
+  An action plus its reply is ~95 characters, up to 100 ms on the wire, on top of
+  `action_duration`. Watch `info["control_late"]` to see whether your robot keeps up with
+  `control_hz`, and lower it if steps are often late.
 * **The robot is the WiFi access point.** While your PC is on `ELEGOO-xxxxxxxx` it
   usually has no internet, unless it has a second network adapter.
 * **One client at a time.** Close the ELEGOO phone app before connecting.
@@ -297,10 +308,10 @@ keep it still for ~2 seconds after switching it on.
   equal values stay visible. *Clear* starts the plots fresh. `--no-plots` skips the plot
   window at start, and `--plot-seconds 30` changes the time window.
 
-The env runs in a background thread and steps it as fast as the robot answers (~5 Hz),
+The env runs in a background thread and steps it at `control_hz`,
 so the window never waits for the robot. If the window freezes, that thread sends
 zero speed. Options: `--fake`, `--max-speed 0.6`, `--min-pwm 40` (small lever movements
-drive instead of sitting in the motor deadband), `--action-duration`, `--pwm-deadzone 120`,
+drive instead of sitting in the motor deadband), `--control-hz 10`, `--action-duration 0`, `--pwm-deadzone 120`,
 (0 turns it off), `--policy` (see below). It needs
 tkinter, which ships with Python. On Debian/Ubuntu: `sudo apt install python3-tk`.
 
@@ -358,7 +369,8 @@ improves `motor_turns`.
 
 | argument | default | |
 |---|---|---|
-| `action_duration` | 0.1 | seconds each action runs before the robot reports |
+| `control_hz` | 10 | steps per second; `None` = as fast as the robot answers |
+| `action_duration` | 0 | seconds an action runs before the robot measures its reply |
 | `hold_timeout` | 0.5 | robot stops if no command arrives this long after its reply |
 | `camera` | `"stream"` | `"snapshot"` fetches `/capture` per step (slower, no background traffic); `"none"` drops the image |
 | `image_shape` | (120, 160) | observation image size (height, width) |

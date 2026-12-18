@@ -3,11 +3,12 @@ import pytest
 from robotgym import RoboGym
 from robotgym.fake_robot import FakeRobotServer
 
-# Actions map straight to PWM (no deadzone), so tests can predict the PWM and the
+# No fixed step rate, so tests run as fast as they can. Actions map straight to PWM (no deadzone), so tests can predict the PWM and the
 # motion; tests of the deadzone turn it on themselves.
-DIRECT = {"pwm_deadzone": 0}
-# Test defaults: DIRECT, and quick resets (short settle, no gyro calibration pause).
-FAST = {"reset_settle_time": 0.05, "calibrate_gyro_on_reset": False, **DIRECT}
+DIRECT = {"pwm_deadzone": 0, "control_hz": None}
+# Test defaults: DIRECT, quick resets (short settle, no gyro calibration pause), and actions
+# long enough to show their effect in their own observation.
+FAST = {"action_duration": 0.1, "reset_settle_time": 0.05, "calibrate_gyro_on_reset": False, **DIRECT}
 
 
 @pytest.fixture
