@@ -1307,7 +1307,8 @@ def main() -> None:
     except tk.TclError as exc:
         parser.exit(1, f"cannot open a window: {exc}\n")
     max_speed = min(max(args.max_speed, 0.1), 1.0)
-    env_kwargs = {"render_mode": "rgb_array", "min_pwm": args.min_pwm}
+    # A safety trip doesn't end the "episode": the env would reset (odometry, a 1 s pause) each time.
+    env_kwargs = {"render_mode": "rgb_array", "min_pwm": args.min_pwm, "safety_terminates": False}
     if args.control_hz is not None:
         env_kwargs["control_hz"] = args.control_hz or None
     if args.action_duration is not None:

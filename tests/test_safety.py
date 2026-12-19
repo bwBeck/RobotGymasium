@@ -277,6 +277,44 @@ def test_safety_judges_the_pwm_the_robot_gets_not_the_action():
             env.close()
 
 
+@pytest.mark.parametrize("recover", [False, True])
+def test_the_tripping_step_gets_the_safety_penalty(recover):
+    with FakeRobotServer(robot=SimRobot(start=(2.55, 1.5, 0.0))) as fake:  # 0.36 m from the wall
+        env = RoboGym(**{**fake.env_kwargs(), **FAST, "camera": "none"}, reward_fn=lambda *_: 0.5)
+        env.safety.config.recover = recover
+        try:
+            env.reset()
+            rewards, penalized = [], []
+            done = []
+            for _ in range(20):
+                _, reward, terminated, _, info = env.step_tracks([0.4, 0.4])
+                rewards.append(reward)
+                penalized.append(info["safety_penalized"])
+                done.append(terminated)
+                if info["safety_trip"] is not None:
+                    break
+            assert rewards[-1] == -1.0 and penalized[-1] and set(rewards[:-1]) == {0.5}
+            assert not any(penalized[:-1])
+            assert done[-1] and not any(done[:-1])  # the trip ends the episode
+            _, reward, terminated, _, info = env.step_tracks([-0.4, -0.4])  # latched (or recovered): no new trip
+            assert reward == 0.5 and not info["safety_penalized"] and not terminated
+        finally:
+            env.close()
+
+
+def test_safety_penalty_and_termination_can_be_turned_off():
+    with FakeRobotServer(robot=SimRobot(start=(2.86, 1.5, 0.0))) as fake:  # 0.05 m from the wall
+        env = RoboGym(**{**fake.env_kwargs(), **FAST, "camera": "none"}, reward_fn=lambda *_: 0.5,
+                      safety_penalty=None, safety_terminates=False)
+        try:
+            env.reset()
+            _, reward, terminated, _, info = env.step_tracks([0.6, 0.6])  # refused: a trip
+            assert info["safety_trip"] is not None and reward == 0.5 and not info["safety_penalized"]
+            assert not terminated
+        finally:
+            env.close()
+
+
 def test_obstacle_stop_works_at_the_default_step_rate():
     with FakeRobotServer(robot=SimRobot(start=(1.9, 1.5, 0.0))) as fake:  # about 1 m of room
         env = RoboGym(**{**fake.env_kwargs(), **FAST, "camera": "none", "control_hz": 10, "action_duration": 0.0})

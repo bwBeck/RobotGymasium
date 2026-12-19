@@ -105,7 +105,10 @@ turns that into the PWM the robot gets, per track:
 
 **Reward / termination** depend on the task you're training, so you supply them:
 `RoboGym(reward_fn=lambda obs, action, info: ..., terminated_fn=lambda obs, info: ...)`.
-The defaults are a reward of 0.0 and never terminating. Limit episode length with
+The defaults are a reward of 0.0 and never terminating. A step in which the safety layer
+trips gets a reward of `safety_penalty` (−1.0) instead of `reward_fn`'s, and
+`info["safety_penalized"]` is True; `safety_penalty=None` turns that off. That step also
+ends the episode (`terminated=True`); `safety_terminates=False` turns that off. Limit episode length with
 `gym.make("RoboGym-v0", max_episode_steps=200)` or `gymnasium.wrappers.TimeLimit`.
 
 `info` also carries, since the last observation, the `[left, right]` drive-sprocket turns
@@ -156,8 +159,8 @@ control uses, `SafetyConfig(recover=True)`; tune it after construction through
 
 With `env.safety.config.recover = False`, a trip **latches**. The env stops the robot at once, then every step sends zero PWM until
 `env.safety.clear()`. `reset()` does not clear it. `info["safety_trip"]` holds the latched
-`SafetyTrip` (`.trigger`, `.message`), or `None` while armed. To end episodes on a trip, pass
-`terminated_fn=lambda obs, info: info["safety_trip"] is not None`.
+`SafetyTrip` (`.trigger`, `.message`), or `None` while armed. The step that trips ends the
+episode (`safety_terminates`, see Reward / termination).
 
 **Recovery** (the default). `recover=True` makes the env back out of a trip by itself, inside
 the step that tripped:

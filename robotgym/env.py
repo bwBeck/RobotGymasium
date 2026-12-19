@@ -130,7 +130,10 @@ class RoboGym(gym.Env):
     ``info["pwm"]`` is the PWM the robot received, ``info["pwm_target"]`` the result of 1.
 
     Reward and termination depend on the task: pass ``reward_fn(obs, action, info)``
-    and ``terminated_fn(obs, info)`` (defaults: 0.0 and never). Bound episodes with
+    and ``terminated_fn(obs, info)`` (defaults: 0.0 and never). A step in which the safety
+    layer trips gets ``safety_penalty`` (-1.0) as its reward instead, and
+    ``info["safety_penalized"]`` is True; with ``safety_terminates`` (True) it also ends the
+    episode (``terminated``). Bound episodes with
     ``gymnasium.wrappers.TimeLimit`` or ``gym.make("RoboGym-v0", max_episode_steps=N)``.
 
     Steps run at a fixed rate, ``control_hz`` (10): ``step`` first waits for its slot on that
@@ -171,7 +174,7 @@ class RoboGym(gym.Env):
         camera_port: int = 81,
         camera_framesize: int | None = 4,
         image_shape: tuple[int, int] = (120, 160),
-        control_hz: float | None = 10.0,
+        control_hz: float | None = 4.0,
         action_duration: float = 0.0,
         max_pwm: int = 255,
         min_pwm: int = 0,
@@ -183,6 +186,8 @@ class RoboGym(gym.Env):
         calibration: RobotCalibration | None = None,
         reward_fn: Callable[[dict, np.ndarray, dict], float] | None = None,
         terminated_fn: Callable[[dict, dict], bool] | None = None,
+        safety_penalty: float | None = -1.0,
+        safety_terminates: bool = True,
         render_mode: str | None = None,
         timeout: float = 1.0,
         retries: int = 2,
@@ -222,6 +227,11 @@ class RoboGym(gym.Env):
             calibration: motor model constants, see :class:`RobotCalibration`.
             reward_fn: ``f(obs, action, info) -> float``; default 0.0.
             terminated_fn: ``f(obs, info) -> bool``; default never.
+            safety_penalty: the reward of a step in which the safety layer trips, in place
+                of ``reward_fn``'s; None keeps ``reward_fn``'s. Only the tripping step: the
+                steps a latched trip then holds the robot for are not penalized.
+            safety_terminates: a step in which the safety layer trips returns
+                ``terminated=True``, whatever ``terminated_fn`` says.
             render_mode: ``"rgb_array"`` (full-size camera frame) or ``"human"``
                 (OpenCV window; needs opencv-python).
             timeout: seconds to wait for a reply on top of ``action_duration``.
@@ -272,6 +282,8 @@ class RoboGym(gym.Env):
         self.safety: SafetyLayer = SafetyLayer(SafetyConfig(recover=True))
         self.reward_fn = reward_fn
         self.terminated_fn = terminated_fn
+        self.safety_terminates = bool(safety_terminates)
+        self.safety_penalty = None if safety_penalty is None else float(safety_penalty)
         self.render_mode = render_mode
         self.timeout = float(timeout)
         self.retries = int(retries)
@@ -427,7 +439,13 @@ class RoboGym(gym.Env):
                 info["safety_recovery"] = self._recover()
 
         reward = float(self.reward_fn(obs, action, info)) if self.reward_fn else 0.0
+        tripped_now = self.safety is not None and self.safety.trip is not None and not was_tripped
+        tripped_now = tripped_now or info.get("safety_recovery") is not None  # recovered: cleared again
+        info["safety_penalized"] = tripped_now and self.safety_penalty is not None
+        if info["safety_penalized"]:
+            reward = self.safety_penalty
         terminated = bool(self.terminated_fn(obs, info)) if self.terminated_fn else False
+        terminated = terminated or (tripped_now and self.safety_terminates)
         if self.render_mode == "human":
             self.render()
         return obs, reward, terminated, False, info
